@@ -95,7 +95,11 @@ struct TuiApp {
     /// Cached combined stats for current selection (recomputed whenever selection changes)
     sel_combined: SpaceStats,
     sel_synergy: u64,
-    /// Tab index: 0 = All, 1..=7 = Category::ALL[idx - 1]
+    /// Categories shown as tabs (1..=tab_categories.len())
+    tab_categories: Vec<Category>,
+    /// Default threshold remembered for toggling `m` (>=100M <-> All sizes)
+    default_min_size: u64,
+    /// Tab index: 0 = All, 1..=tab_categories.len()
     active_tab: usize,
     show_protected: bool,
     sort_by: SortBy,
@@ -110,6 +114,12 @@ impl TuiApp {
     fn new(cfg: Config, mut scan_opts: ScanOptions, use_trash: bool) -> Self {
         scan_opts.show_progress = false;
         let disk = volume_space(&crate::config::home_dir());
+        let tab_categories = scan_opts.categories.clone();
+        let default_min_size = if scan_opts.min_size_bytes > 0 {
+            scan_opts.min_size_bytes
+        } else {
+            100 * 1024 * 1024
+        };
         let mut app = Self {
             cfg,
             scan_opts,
@@ -120,6 +130,8 @@ impl TuiApp {
             selected_ids: HashSet::new(),
             sel_combined: SpaceStats::default(),
             sel_synergy: 0,
+            tab_categories,
+            default_min_size,
             active_tab: 0,
             show_protected: true,
             sort_by: SortBy::Reclaimable,
@@ -186,7 +198,7 @@ impl TuiApp {
         let tab_cat = if self.active_tab == 0 {
             None
         } else {
-            Category::ALL.get(self.active_tab - 1).copied()
+            self.tab_categories.get(self.active_tab - 1).copied()
         };
         let needle = self.search_query.trim().to_ascii_lowercase();
 
@@ -563,7 +575,7 @@ impl TuiApp {
                     return;
                 }
 
-                let tab_count = Category::ALL.len() + 1;
+                let tab_count = self.tab_categories.len() + 1;
                 match code {
                     KeyCode::Char('q') | KeyCode::Esc => self.should_quit = true,
                     KeyCode::Down | KeyCode::Char('j') => self.move_cursor(1),
@@ -625,6 +637,19 @@ impl TuiApp {
                     }
                     KeyCode::Char('/') => {
                         self.search_active = true;
+                    }
+                    KeyCode::Char('m') => {
+                        if self.scan_opts.min_size_bytes > 0 {
+                            self.scan_opts.min_size_bytes = 0;
+                            self.set_toast("Showing all sizes (rescanning...)");
+                        } else {
+                            self.scan_opts.min_size_bytes = self.default_min_size;
+                            self.set_toast(format!(
+                                "Focusing on large items >= {} (rescanning...)",
+                                format_bytes(self.default_min_size)
+                            ));
+                        }
+                        self.start_scan();
                     }
                     KeyCode::Char('r') => {
                         self.start_scan();
@@ -870,12 +895,12 @@ fn draw_header(f: &mut Frame, app: &TuiApp, area: Rect) {
 }
 
 fn draw_tabs(f: &mut Frame, app: &TuiApp, area: Rect) {
-    let mut titles: Vec<Line> = Vec::with_capacity(Category::ALL.len() + 1);
+    let mut titles: Vec<Line> = Vec::with_capacity(app.tab_categories.len() + 1);
 
     let all_count = app.report.as_ref().map_or(0, |r| r.candidates.len());
     titles.push(Line::from(format!("1:All ({all_count})")));
 
-    for (idx, &cat) in Category::ALL.iter().enumerate() {
+    for (idx, &cat) in app.tab_categories.iter().enumerate() {
         let count = app.report.as_ref().map_or(0, |r| {
             r.candidates.iter().filter(|c| c.category == cat).count()
         });
@@ -887,6 +912,18 @@ fn draw_tabs(f: &mut Frame, app: &TuiApp, area: Rect) {
         )));
     }
 
+    let size_badge = if app.scan_opts.min_size_bytes > 0 {
+        format!(">={}", format_bytes(app.scan_opts.min_size_bytes))
+    } else {
+        "All sizes".to_string()
+    };
+    let omitted = app
+        .report
+        .as_ref()
+        .filter(|r| r.skipped_small_count > 0)
+        .map(|r| format!(" · {} tiny omitted", r.skipped_small_count))
+        .unwrap_or_default();
+
     let tabs = Tabs::new(titles)
         .select(app.active_tab)
         .block(
@@ -896,7 +933,7 @@ fn draw_tabs(f: &mut Frame, app: &TuiApp, area: Rect) {
                 .border_style(Style::default().fg(Color::DarkGray))
                 .title(Span::styled(
                     format!(
-                        " Categories · Sort: {} · Protected: {} ",
+                        " Categories · Min: {size_badge}{omitted} · Sort: {} · Protected: {} ",
                         app.sort_by.label(),
                         if app.show_protected {
                             "Shown"
@@ -1403,7 +1440,7 @@ fn draw_footer(f: &mut Frame, app: &TuiApp, area: Rect) {
     spans.extend(key("Tab", "Cat"));
     spans.extend(key("a/n", "All/None"));
     spans.extend(key("x", "Pin/Exclude"));
-    spans.extend(key("u", "Unlock"));
+    spans.extend(key("m", "MinSize"));
     spans.extend(key("/", "Filter"));
     spans.extend(key("t", "Trash/Rm"));
     spans.extend(key("Enter", "Clean"));
@@ -1811,6 +1848,9 @@ mod tests {
             combined_cleanable: SpaceStats::default(),
             sum_individual_cleanable_reclaimable: 0,
             clone_synergy_bytes: 0,
+            skipped_small_count: 5,
+            skipped_small_bytes: 4 * 1024 * 1024,
+            min_size_bytes: 100 * 1024 * 1024,
             local_snapshots: Vec::new(),
             active_builders: Vec::new(),
         }
@@ -1821,8 +1861,10 @@ mod tests {
         let mut app = TuiApp {
             cfg: Config::default(),
             scan_opts: ScanOptions {
-                categories: Category::ALL.to_vec(),
+                categories: Category::SAFE_DEFAULT.to_vec(),
                 min_age: Duration::from_secs(86400),
+                min_size_bytes: 100 * 1024 * 1024,
+                include_heavy_caches: false,
                 ignore_age: false,
                 extra_roots: Vec::new(),
                 show_progress: false,
@@ -1838,6 +1880,8 @@ mod tests {
             selected_ids: HashSet::new(),
             sel_combined: SpaceStats::default(),
             sel_synergy: 0,
+            tab_categories: Category::SAFE_DEFAULT.to_vec(),
+            default_min_size: 100 * 1024 * 1024,
             active_tab: 0,
             show_protected: true,
             sort_by: SortBy::Reclaimable,

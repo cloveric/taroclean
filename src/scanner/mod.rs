@@ -148,8 +148,11 @@ impl Candidate {
 pub struct ScanOptions {
     pub categories: Vec<Category>,
     pub min_age: Duration,
-    /// Bypass soft age (`min_age`) protection. Hard locks (OWNER-HOLD, active process,
-    /// dirty/unpushed git, manual backups, kept latest releases) remain strictly enforced.
+    /// Ignore tiny filesystem items smaller than this threshold (both apparent & reclaimable).
+    pub min_size_bytes: u64,
+    /// Include heavier opt-in caches (e.g. Playwright browsers, unpacked Cargo src).
+    pub include_heavy_caches: bool,
+    /// Bypass soft age / active-repo protection. Hard locks remain strictly enforced.
     pub ignore_age: bool,
     pub extra_roots: Vec<PathBuf>,
     pub show_progress: bool,
@@ -161,6 +164,9 @@ pub struct ScanReport {
     pub combined_cleanable: SpaceStats,
     pub sum_individual_cleanable_reclaimable: u64,
     pub clone_synergy_bytes: u64,
+    pub skipped_small_count: usize,
+    pub skipped_small_bytes: u64,
+    pub min_size_bytes: u64,
     pub local_snapshots: Vec<snapshots::LocalSnapshot>,
     pub active_builders: Vec<String>,
 }
@@ -201,7 +207,11 @@ pub fn run_scan(cfg: &Config, opts: &ScanOptions) -> ScanReport {
         ));
     }
     if cats.contains(&Category::Caches) {
-        discovered.extend(caches::discover_caches(&effective_cfg, &activity));
+        discovered.extend(caches::discover_caches(
+            &effective_cfg,
+            &activity,
+            opts.include_heavy_caches,
+        ));
     }
     if cats.contains(&Category::Scratch) {
         discovered.extend(tarobird::discover_scratch(&effective_cfg));
@@ -325,9 +335,28 @@ pub fn run_scan(cfg: &Config, opts: &ScanOptions) -> ScanReport {
         bar.finish_and_clear();
     }
 
-    // Filter out empty 0-byte directory hits (except snapshot / simulator actions).
+    // Filter out empty 0-byte directory hits, and skip tiny items below `min_size_bytes`
+    // so the user only sees obvious high-impact chunks (non-path snapshot/simulator actions always kept).
+    let mut skipped_small_count = 0usize;
+    let mut skipped_small_bytes = 0u64;
     candidates.retain(|c| match &c.action {
-        ActionKind::RemovePath { .. } => c.stats.apparent_bytes > 0 || c.stats.file_count > 0,
+        ActionKind::RemovePath { .. } => {
+            if c.stats.apparent_bytes == 0 && c.stats.file_count == 0 {
+                return false;
+            }
+            if opts.min_size_bytes > 0
+                && c.stats.apparent_bytes < opts.min_size_bytes
+                && c.stats.reclaimable_bytes < opts.min_size_bytes
+            {
+                skipped_small_count += 1;
+                if c.is_cleanable() {
+                    skipped_small_bytes =
+                        skipped_small_bytes.saturating_add(c.stats.reclaimable_bytes);
+                }
+                return false;
+            }
+            true
+        }
         _ => true,
     });
 
@@ -352,6 +381,9 @@ pub fn run_scan(cfg: &Config, opts: &ScanOptions) -> ScanReport {
         combined_cleanable,
         sum_individual_cleanable_reclaimable: sum_individual,
         clone_synergy_bytes: synergy,
+        skipped_small_count,
+        skipped_small_bytes,
+        min_size_bytes: opts.min_size_bytes,
         local_snapshots,
         active_builders: activity.active_builders,
     }

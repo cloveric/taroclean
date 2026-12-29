@@ -19,8 +19,10 @@ pub struct Config {
     pub tarobird_host_root: Option<PathBuf>,
     /// Absolute paths or directory names that taroclean must never touch.
     pub exclude_paths: Vec<PathBuf>,
-    /// Minimum age before an item is eligible for cleanup (e.g. "6h", "24h", "0").
+    /// Minimum age before an item is eligible for cleanup (e.g. "24h", "6h", "0").
     pub min_age: String,
+    /// Ignore tiny items smaller than this threshold (e.g. "100M", "50M", "0").
+    pub min_size: String,
     /// Number of newest TaroBird host SQLite auto-backups to retain.
     pub keep_backups: usize,
     /// Number of newest TaroBird release staging folders to retain.
@@ -61,6 +63,7 @@ impl Default for Config {
             ),
             exclude_paths: Vec::new(),
             min_age: "24h".to_string(),
+            min_size: "100M".to_string(),
             keep_backups: 2,
             keep_releases: 1,
             max_depth: 5,
@@ -126,6 +129,9 @@ exclude_paths = []
 
 # Protect items modified more recently than this duration (e.g. "24h", "6h", "7d", "0")
 min_age = "24h"
+
+# Focus on obvious large targets; skip tiny items below this size (e.g. "100M", "50M", "0")
+min_size = "100M"
 
 # Retain newest N TaroBird host SQLite auto-backups and release staging folders
 keep_backups = 2

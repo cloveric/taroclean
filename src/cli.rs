@@ -45,15 +45,23 @@ pub enum Commands {
 
 #[derive(Debug, Args, Default)]
 pub struct UiArgs {
-    /// Categories to load into TUI (defaults to all categories, with opt-in items unchecked)
+    /// Categories to load into TUI (defaults to high-confidence safe categories: updates,builds,xcode,snapshots,caches)
     #[arg(short, long, value_delimiter = ',')]
     pub category: Vec<Category>,
 
-    /// Minimum age before an item is eligible (e.g. 6h, 24h, 7d, 0). Overrides config.
+    /// Also include opt-in categories (node, scratch) and heavy re-download caches
+    #[arg(short, long)]
+    pub all: bool,
+
+    /// Minimum age before an item is eligible (e.g. 24h, 6h, 7d, 0). Overrides config.
     #[arg(long)]
     pub min_age: Option<String>,
 
-    /// Bypass min-age guard (hard safety locks like OWNER-HOLD, active processes, and unpushed git remain enforced)
+    /// Skip tiny items smaller than this size (default from config: 100M; use 0 for all)
+    #[arg(long)]
+    pub min_size: Option<String>,
+
+    /// Bypass soft guards (age / active repo); hard safety locks remain strictly enforced
     #[arg(long)]
     pub force: bool,
 
@@ -66,21 +74,21 @@ pub struct UiArgs {
     pub trash: bool,
 }
 
-#[derive(Debug, Args)]
+#[derive(Debug, Args, Default)]
 pub struct ScanArgs {
-    /// Categories to scan (comma-separated or repeated). Defaults to safe categories (updates,builds,xcode,snapshots,caches).
+    /// Categories to scan (comma-separated or repeated). Defaults to high-confidence safe categories (updates,builds,xcode,snapshots,caches).
     #[arg(short, long, value_delimiter = ',')]
     pub category: Vec<Category>,
 
-    /// Include opt-in categories (node, scratch) in addition to default safe categories
+    /// Also include opt-in categories (node, scratch) and heavy re-download caches
     #[arg(short, long)]
     pub all: bool,
 
-    /// Minimum age before an item is eligible (e.g. 6h, 24h, 7d, 0). Overrides config.
+    /// Minimum age before an item is eligible (e.g. 24h, 6h, 7d, 0). Overrides config.
     #[arg(long)]
     pub min_age: Option<String>,
 
-    /// Bypass min-age guard (hard safety locks like OWNER-HOLD, active processes, and unpushed git remain enforced)
+    /// Bypass soft guards (age / active repo); hard safety locks remain strictly enforced
     #[arg(long)]
     pub force: bool,
 
@@ -88,44 +96,34 @@ pub struct ScanArgs {
     #[arg(long)]
     pub root: Vec<PathBuf>,
 
-    /// Hide individual rows smaller than this size in table output (default: 1M; use 0 for all)
-    #[arg(long, default_value = "1M")]
-    pub min_size: String,
+    /// Skip tiny items smaller than this size (default from config: 100M; use 0 for all)
+    #[arg(long)]
+    pub min_size: Option<String>,
 
     /// Output machine-readable JSON
     #[arg(long)]
     pub json: bool,
 }
 
-impl Default for ScanArgs {
-    fn default() -> Self {
-        Self {
-            category: Vec::new(),
-            all: false,
-            min_age: None,
-            force: false,
-            root: Vec::new(),
-            min_size: "1M".to_string(),
-            json: false,
-        }
-    }
-}
-
 #[derive(Debug, Args)]
 pub struct CleanArgs {
-    /// Categories to clean (comma-separated or repeated). Defaults to safe categories (updates,builds,xcode,snapshots,caches).
+    /// Categories to clean (comma-separated or repeated). Defaults to high-confidence safe categories (updates,builds,xcode,snapshots,caches).
     #[arg(short, long, value_delimiter = ',')]
     pub category: Vec<Category>,
 
-    /// Include opt-in categories (node, scratch) as well
+    /// Include opt-in categories (node, scratch) and heavy re-download caches as well
     #[arg(short, long)]
     pub all: bool,
 
-    /// Minimum age before an item is eligible (e.g. 6h, 24h, 7d, 0). Overrides config.
+    /// Minimum age before an item is eligible (e.g. 24h, 6h, 7d, 0). Overrides config.
     #[arg(long)]
     pub min_age: Option<String>,
 
-    /// Bypass min-age guard (hard safety locks like OWNER-HOLD, active processes, and unpushed git remain enforced)
+    /// Skip tiny items smaller than this size (default from config: 100M; use 0 for all)
+    #[arg(long)]
+    pub min_size: Option<String>,
+
+    /// Bypass soft guards (age / active repo); hard safety locks remain strictly enforced
     #[arg(long)]
     pub force: bool,
 

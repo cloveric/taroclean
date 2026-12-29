@@ -129,8 +129,18 @@ fn scan_and_clean_respects_all_hard_safety_guards() {
             .unwrap();
     }
 
-    // Scan with --all --force --json (even --force MUST keep hard locks intact!)
-    let out = run_with_fake_home(h, &["scan", "--all", "--force", "--json"]);
+    // Default scan (min_size = 100M) should skip all these tiny (<1 MiB) test blobs!
+    let default_out = run_with_fake_home(h, &["scan", "--all", "--force", "--json"]);
+    assert!(default_out.status.success());
+    let default_rep: Value = serde_json::from_slice(&default_out.stdout).unwrap();
+    assert_eq!(default_rep["candidates"].as_array().unwrap().len(), 0);
+    assert!(default_rep["skipped_small_count"].as_u64().unwrap() >= 6);
+
+    // Scan with --all --force --min-size 0 --json (even --force MUST keep hard locks intact!)
+    let out = run_with_fake_home(
+        h,
+        &["scan", "--all", "--force", "--min-size", "0", "--json"],
+    );
     assert!(
         out.status.success(),
         "scan failed: {}",
@@ -187,12 +197,23 @@ fn scan_and_clean_respects_all_hard_safety_guards() {
     }
 
     // Dry-run clean deletes nothing
-    let dry = run_with_fake_home(h, &["clean", "--all", "--force", "--dry-run", "--json"]);
+    let dry = run_with_fake_home(
+        h,
+        &[
+            "clean",
+            "--all",
+            "--force",
+            "--min-size",
+            "0",
+            "--dry-run",
+            "--json",
+        ],
+    );
     assert!(dry.status.success());
     assert!(upd_root.join("old-sandbox-1").exists());
     assert!(rust_proj.join("target").exists());
 
-    // Execute clean with --all --force --apply --yes
+    // Execute clean with --all --force --min-size 0 --apply --yes
     let clean = run_with_fake_home(
         h,
         &[
@@ -200,6 +221,8 @@ fn scan_and_clean_respects_all_hard_safety_guards() {
             "--category",
             "updates,builds,snapshots,scratch",
             "--force",
+            "--min-size",
+            "0",
             "--apply",
             "--yes",
             "--json",

@@ -65,10 +65,10 @@ pub fn discover_updates_and_releases(cfg: &Config) -> Vec<DiscoveredItem> {
             if name.starts_with("distribution-") {
                 let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
                 distributions.push((mtime, p, name));
-            } else if name.starts_with("preflight-") || name.starts_with("scripts-rc") {
+            } else if name.starts_with("preflight-") {
                 items.push(DiscoveredItem {
                     category: Category::Updates,
-                    label: format!("TaroBird release staging: {name}"),
+                    label: format!("TaroBird release preflight: {name}"),
                     action: ActionKind::RemovePath { path: p.clone() },
                     path: Some(p),
                     hard_protection: None,

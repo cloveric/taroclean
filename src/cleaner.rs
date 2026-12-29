@@ -42,14 +42,14 @@ pub fn cmd_ui(cfg: &Config, args: UiArgs) -> Result<()> {
     }
     let min_age_str = args.min_age.as_deref().unwrap_or(&cfg.min_age);
     let min_age = parse_duration_spec(min_age_str)?;
-    let categories = if args.category.is_empty() {
-        Category::ALL.to_vec()
-    } else {
-        args.category
-    };
+    let min_size_str = args.min_size.as_deref().unwrap_or(&cfg.min_size);
+    let min_size_bytes = parse_size_spec(min_size_str)?;
+    let categories = resolve_categories(&args.category, args.all);
     let opts = ScanOptions {
         categories,
         min_age,
+        min_size_bytes,
+        include_heavy_caches: args.all,
         ignore_age: args.force,
         extra_roots: args.root,
         show_progress: false,
@@ -60,7 +60,8 @@ pub fn cmd_ui(cfg: &Config, args: UiArgs) -> Result<()> {
 pub fn cmd_scan(cfg: &Config, args: ScanArgs) -> Result<()> {
     let min_age_str = args.min_age.as_deref().unwrap_or(&cfg.min_age);
     let min_age = parse_duration_spec(min_age_str)?;
-    let min_size = parse_size_spec(&args.min_size)?;
+    let min_size_str = args.min_size.as_deref().unwrap_or(&cfg.min_size);
+    let min_size_bytes = parse_size_spec(min_size_str)?;
     let categories = resolve_categories(&args.category, args.all);
     let show_progress = !args.json && io::stderr().is_terminal();
 
@@ -69,6 +70,8 @@ pub fn cmd_scan(cfg: &Config, args: ScanArgs) -> Result<()> {
         &ScanOptions {
             categories,
             min_age,
+            min_size_bytes,
+            include_heavy_caches: args.all,
             ignore_age: args.force,
             extra_roots: args.root,
             show_progress,
@@ -80,7 +83,7 @@ pub fn cmd_scan(cfg: &Config, args: ScanArgs) -> Result<()> {
         return Ok(());
     }
 
-    print_scan_report(&report, min_size);
+    print_scan_report(&report);
     Ok(())
 }
 
@@ -89,7 +92,7 @@ fn render_bar(ratio: f64, width: usize) -> String {
     format!("{}{}", "█".repeat(filled), "░".repeat(width - filled))
 }
 
-pub fn print_scan_report(report: &ScanReport, min_display_size: u64) {
+pub fn print_scan_report(report: &ScanReport) {
     let home = crate::config::home_dir();
     let rule = "─".repeat(78);
 
@@ -252,21 +255,8 @@ pub fn print_scan_report(report: &ScanReport, min_display_size: u64) {
             }
         );
 
-        let mut hidden_count = 0usize;
-        let mut hidden_bytes = 0u64;
-
         for item in &items {
             let is_non_path = item.path.is_none();
-            if !is_non_path
-                && item.stats.apparent_bytes < min_display_size
-                && item.stats.reclaimable_bytes < min_display_size
-            {
-                hidden_count += 1;
-                if item.is_cleanable() {
-                    hidden_bytes = hidden_bytes.saturating_add(item.stats.reclaimable_bytes);
-                }
-                continue;
-            }
 
             let size_col = if is_non_path {
                 format!("{:>10}", "action")
@@ -337,18 +327,6 @@ pub fn print_scan_report(report: &ScanReport, min_display_size: u64) {
             );
         }
 
-        if hidden_count > 0 {
-            println!(
-                "  {}",
-                format!(
-                    "… +{} smaller item(s) (< {}, {} reclaimable; pass `--min-size 0` to list all)",
-                    hidden_count,
-                    format_bytes(min_display_size),
-                    format_bytes(hidden_bytes)
-                )
-                .if_supports_color(Stream::Stdout, |t| t.dimmed())
-            );
-        }
         println!();
     }
 
@@ -373,9 +351,17 @@ pub fn print_scan_report(report: &ScanReport, min_display_size: u64) {
         "Summary".if_supports_color(Stream::Stdout, |t| t.bold())
     );
     println!(
-        "  Items:                {} cleanable · {} hard-locked · {} recent (< min-age)",
+        "  Items:                {} cleanable · {} hard-locked · {} guarded",
         cleanable_count, hard_locked_count, soft_locked_count
     );
+    if report.skipped_small_count > 0 {
+        println!(
+            "  Small items omitted:  {} item(s) < {} ({} reclaimable; pass `--min-size 0` to include)",
+            report.skipped_small_count,
+            format_bytes(report.min_size_bytes),
+            format_bytes(report.skipped_small_bytes)
+        );
+    }
     println!(
         "  Apparent size:        {} ({} files)",
         format_bytes(report.combined_cleanable.apparent_bytes),
@@ -560,6 +546,8 @@ fn prompt_confirm(prompt: &str) -> Result<bool> {
 pub fn cmd_clean(cfg: &Config, args: CleanArgs) -> Result<()> {
     let min_age_str = args.min_age.as_deref().unwrap_or(&cfg.min_age);
     let min_age = parse_duration_spec(min_age_str)?;
+    let min_size_str = args.min_size.as_deref().unwrap_or(&cfg.min_size);
+    let min_size_bytes = parse_size_spec(min_size_str)?;
     let is_tty = io::stdin().is_terminal() && io::stdout().is_terminal();
 
     // Launch full-screen TUI when interactive (TTY without --apply / --dry-run / --json)
@@ -568,14 +556,12 @@ pub fn cmd_clean(cfg: &Config, args: CleanArgs) -> Result<()> {
         if !is_tty {
             bail!("--interactive requires an interactive terminal (TTY)");
         }
-        let categories = if !args.category.is_empty() {
-            args.category
-        } else {
-            Category::ALL.to_vec()
-        };
+        let categories = resolve_categories(&args.category, args.all);
         let opts = ScanOptions {
             categories,
             min_age,
+            min_size_bytes,
+            include_heavy_caches: args.all,
             ignore_age: args.force,
             extra_roots: args.root,
             show_progress: false,
@@ -599,6 +585,8 @@ pub fn cmd_clean(cfg: &Config, args: CleanArgs) -> Result<()> {
         &ScanOptions {
             categories,
             min_age,
+            min_size_bytes,
+            include_heavy_caches: args.all,
             ignore_age: args.force,
             extra_roots: args.root,
             show_progress,

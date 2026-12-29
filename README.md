@@ -27,7 +27,9 @@ Standard `du -sh` also **dramatically misleads on APFS**: Copy-on-Write clones (
   - `caches` — Cargo, Gradle, npm, Bun, pnpm, SwiftPM, Xcode, Playwright, pip/uv, and `~/Library/Caches/com.taro*`
   - `node` *(opt-in)* — `node_modules/` directories
   - `scratch` *(opt-in)* — Stale `*.noindex` scratch sandboxes
-- **Defense-in-Depth Anti-Accidental-Deletion Guards**:
+- **Big & Obvious Only, Skip Anything Doubtful**:
+  - Defaults to **`min_size = 100 MiB`** and **`min_age = 24h`**, surfacing only large, 100% regenerable targets (Rust `target/`, Swift `.build/`, Gradle output `build/`, Xcode DerivedData, update sandboxes, APFS local snapshots, and global package caches)
+  - Questionable directories (`scratch` `*.noindex`, `node_modules`, Playwright browsers, unpacked Cargo `src`) are **excluded by default** and only shown when you explicitly pass `--all` or `-c`
   - **Hard Locks (never bypassed even by `--force`)**:
     - Nested Git repo audit (up to depth 3): protects repos with uncommitted changes, **unpushed local commits**, or stashes
     - Active process detection via `/bin/ps` + `lsof -d cwd,txt` (protects open shells, editors, daemons, and running builders)
