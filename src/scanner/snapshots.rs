@@ -1,9 +1,12 @@
 use crate::config::Config;
 use crate::scanner::{ActionKind, Category, DiscoveredItem};
-use anyhow::{Context, Result, bail};
+#[cfg(target_os = "macos")]
+use anyhow::Context;
+use anyhow::{Result, bail};
 use serde::Serialize;
 use std::fs;
 use std::path::PathBuf;
+#[cfg(target_os = "macos")]
 use std::process::Command;
 use std::time::SystemTime;
 
@@ -73,6 +76,7 @@ pub fn list_local_snapshots() -> Vec<LocalSnapshot> {
     Vec::new()
 }
 
+#[allow(dead_code)]
 pub fn parse_tmutil_snapshot_line(line: &str) -> Option<String> {
     if let Some(rest) = line.strip_prefix("com.apple.TimeMachine.") {
         let ts = rest.strip_suffix(".local").unwrap_or(rest);

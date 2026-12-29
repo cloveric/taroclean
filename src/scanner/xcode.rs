@@ -1,8 +1,10 @@
 use crate::config::{Config, home_dir};
 use crate::safety::ActivitySnapshot;
 use crate::scanner::{ActionKind, Category, DiscoveredItem};
+#[cfg(target_os = "macos")]
 use serde_json::Value;
 use std::fs;
+#[cfg(target_os = "macos")]
 use std::process::Command;
 
 /// Discover Xcode DerivedData, CoreSimulator caches, and unavailable simulator devices.

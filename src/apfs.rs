@@ -493,6 +493,7 @@ pub fn volume_space(path: &Path) -> Option<VolumeSpace> {
     })
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy)]
 struct ApfsAttrs {
     private_size: u64,
@@ -500,6 +501,7 @@ struct ApfsAttrs {
     clone_refcnt: u32,
 }
 
+#[allow(dead_code)]
 enum ApfsQueryResult {
     Supported(ApfsAttrs),
     Unsupported,

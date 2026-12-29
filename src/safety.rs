@@ -5,7 +5,6 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::SystemTime;
 
 #[derive(Debug, Clone, Default)]
 pub struct ActivitySnapshot {
@@ -627,6 +626,7 @@ fn make_writable_recursive(root: &Path) {
 
 #[cfg(target_os = "macos")]
 fn move_to_trash(path: &Path) -> Result<()> {
+    use std::time::SystemTime;
     // If trashing a `.app` bundle, wrap it in a same-volume `.noindex` envelope so
     // Spotlight does not re-index the retired bundle inside ~/.Trash.
     let target_to_trash: PathBuf;
