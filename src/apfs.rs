@@ -1,0 +1,651 @@
+use rayon::prelude::*;
+use rustc_hash::FxHashMap;
+use serde::Serialize;
+use std::ffi::CString;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use walkdir::WalkDir;
+
+#[derive(Debug, Clone, Copy, Default, Serialize)]
+pub struct SpaceStats {
+    /// Sum of allocated block bytes (`st_blocks * 512`) across all walked files, like `du`.
+    pub apparent_bytes: u64,
+    /// Bytes guaranteed to be freed if the entire walked set is deleted together
+    /// (accounting for APFS copy-on-write clones and hardlinks).
+    pub reclaimable_bytes: u64,
+    /// Allocated bytes shared with files outside the walked set (clones or hardlinks
+    /// that survive deletion, plus partially diverged APFS extents).
+    pub shared_bytes: u64,
+    /// Regular files inspected.
+    pub file_count: u64,
+    /// Metadata/getattrlist read failures (e.g. permission denied or vanished file).
+    pub read_errors: u64,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct VolumeSpace {
+    pub total_bytes: u64,
+    pub available_bytes: u64,
+    pub used_bytes: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct HardlinkEntry {
+    alloc: u64,
+    nlink: u32,
+    seen: u32,
+    apfs_known: bool,
+    priv_size: u64,
+    clone_id: u64,
+    clone_refcnt: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CloneEntry {
+    max_shared: u64,
+    priv_sum: u64,
+    refcnt: u32,
+    seen: u32,
+}
+
+/// Exact clone- and hardlink-aware disk space accumulator.
+///
+/// Multiple `SpaceAccumulator` instances computed for disjoint paths can be merged
+/// via [`SpaceAccumulator::merge`] to calculate the exact combined reclaimable space
+/// when deleting those paths together (revealing cross-directory APFS clones).
+#[derive(Debug, Clone, Default)]
+pub struct SpaceAccumulator {
+    apparent_bytes: u64,
+    file_count: u64,
+    read_errors: u64,
+    direct_reclaimable: u64,
+    direct_shared: u64,
+    hardlinks: FxHashMap<(u64, u64), HardlinkEntry>,
+    clones: FxHashMap<(u64, u64), CloneEntry>,
+}
+
+impl SpaceAccumulator {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    fn record_unlinked_inode(
+        &mut self,
+        dev: u64,
+        alloc: u64,
+        apfs_known: bool,
+        priv_size: u64,
+        clone_id: u64,
+        clone_refcnt: u32,
+    ) {
+        if !apfs_known {
+            self.direct_reclaimable = self.direct_reclaimable.saturating_add(alloc);
+            return;
+        }
+
+        if clone_refcnt > 1 && clone_id != 0 {
+            let shared_part = alloc.saturating_sub(priv_size);
+            let entry = self
+                .clones
+                .entry((dev, clone_id))
+                .or_insert_with(|| CloneEntry {
+                    max_shared: shared_part,
+                    priv_sum: 0,
+                    refcnt: clone_refcnt,
+                    seen: 0,
+                });
+            if shared_part > entry.max_shared {
+                entry.max_shared = shared_part;
+            }
+            if clone_refcnt > entry.refcnt {
+                entry.refcnt = clone_refcnt;
+            }
+            entry.priv_sum = entry.priv_sum.saturating_add(priv_size);
+            entry.seen = entry.seen.saturating_add(1);
+        } else {
+            // Uncloned file (priv == alloc) or partially diverged clone (cref <= 1, priv < alloc).
+            let effective_priv = priv_size.min(alloc);
+            self.direct_reclaimable = self.direct_reclaimable.saturating_add(effective_priv);
+            let diverged_shared = alloc.saturating_sub(effective_priv);
+            self.direct_shared = self.direct_shared.saturating_add(diverged_shared);
+        }
+    }
+
+    pub fn record_file(&mut self, path: &Path, meta: &std::fs::Metadata) {
+        self.file_count = self.file_count.saturating_add(1);
+        let alloc = meta.blocks().saturating_mul(512);
+        self.apparent_bytes = self.apparent_bytes.saturating_add(alloc);
+        if alloc == 0 {
+            return;
+        }
+
+        let dev = meta.dev();
+        let ino = meta.ino();
+        let nlink = meta.nlink().min(u32::MAX as u64) as u32;
+
+        let (apfs_known, priv_size, clone_id, clone_refcnt) = match query_apfs_attrs(path) {
+            ApfsQueryResult::Supported(attrs) => {
+                (true, attrs.private_size, attrs.clone_id, attrs.clone_refcnt)
+            }
+            ApfsQueryResult::Unsupported => (false, alloc, 0, 1),
+            ApfsQueryResult::Error => {
+                self.read_errors = self.read_errors.saturating_add(1);
+                // Conservative fallback: still count apparent, do not claim unverified reclaimable.
+                return;
+            }
+        };
+
+        if nlink > 1 {
+            let entry = self
+                .hardlinks
+                .entry((dev, ino))
+                .or_insert_with(|| HardlinkEntry {
+                    alloc,
+                    nlink,
+                    seen: 0,
+                    apfs_known,
+                    priv_size,
+                    clone_id,
+                    clone_refcnt,
+                });
+            entry.seen = entry.seen.saturating_add(1);
+            if nlink > entry.nlink {
+                entry.nlink = nlink;
+            }
+            return;
+        }
+
+        self.record_unlinked_inode(dev, alloc, apfs_known, priv_size, clone_id, clone_refcnt);
+    }
+
+    pub fn record_error(&mut self) {
+        self.read_errors = self.read_errors.saturating_add(1);
+    }
+
+    /// Merge another disjoint accumulator into `self`.
+    pub fn merge(&mut self, other: &SpaceAccumulator) {
+        self.apparent_bytes = self.apparent_bytes.saturating_add(other.apparent_bytes);
+        self.file_count = self.file_count.saturating_add(other.file_count);
+        self.read_errors = self.read_errors.saturating_add(other.read_errors);
+        self.direct_reclaimable = self
+            .direct_reclaimable
+            .saturating_add(other.direct_reclaimable);
+        self.direct_shared = self.direct_shared.saturating_add(other.direct_shared);
+
+        for (&key, &val) in &other.hardlinks {
+            self.hardlinks
+                .entry(key)
+                .and_modify(|e| {
+                    e.seen = e.seen.saturating_add(val.seen);
+                    if val.nlink > e.nlink {
+                        e.nlink = val.nlink;
+                    }
+                })
+                .or_insert(val);
+        }
+
+        for (&key, &val) in &other.clones {
+            self.clones
+                .entry(key)
+                .and_modify(|e| {
+                    e.seen = e.seen.saturating_add(val.seen);
+                    e.priv_sum = e.priv_sum.saturating_add(val.priv_sum);
+                    if val.max_shared > e.max_shared {
+                        e.max_shared = val.max_shared;
+                    }
+                    if val.refcnt > e.refcnt {
+                        e.refcnt = val.refcnt;
+                    }
+                })
+                .or_insert(val);
+        }
+    }
+
+    /// Compute finalized exact stats for this accumulator.
+    pub fn finalize(&self) -> SpaceStats {
+        let mut reclaimable = self.direct_reclaimable;
+        let mut shared = self.direct_shared;
+
+        // First resolve hardlinks: an inode is only freed once all `nlink` directory
+        // entries pointing to it are inside the deletion set. If an unlinked hardlinked
+        // inode also belongs to an APFS clone group, combine it with `self.clones`.
+        let mut extra_clones: FxHashMap<(u64, u64), CloneEntry> = FxHashMap::default();
+
+        for (&(dev, _ino), entry) in &self.hardlinks {
+            if entry.seen < entry.nlink {
+                shared = shared.saturating_add(entry.alloc);
+                continue;
+            }
+            if !entry.apfs_known {
+                reclaimable = reclaimable.saturating_add(entry.alloc);
+            } else if entry.clone_refcnt > 1 && entry.clone_id != 0 {
+                let shared_part = entry.alloc.saturating_sub(entry.priv_size);
+                let c = extra_clones
+                    .entry((dev, entry.clone_id))
+                    .or_insert_with(|| CloneEntry {
+                        max_shared: shared_part,
+                        priv_sum: 0,
+                        refcnt: entry.clone_refcnt,
+                        seen: 0,
+                    });
+                if shared_part > c.max_shared {
+                    c.max_shared = shared_part;
+                }
+                if entry.clone_refcnt > c.refcnt {
+                    c.refcnt = entry.clone_refcnt;
+                }
+                c.priv_sum = c.priv_sum.saturating_add(entry.priv_size);
+                c.seen = c.seen.saturating_add(1);
+            } else {
+                let effective_priv = entry.priv_size.min(entry.alloc);
+                reclaimable = reclaimable.saturating_add(effective_priv);
+                shared = shared.saturating_add(entry.alloc.saturating_sub(effective_priv));
+            }
+        }
+
+        // Evaluate clone groups, merging any extra clone hits from resolved hardlinks.
+        for (&key, &c) in &self.clones {
+            let mut combined = c;
+            if let Some(ex) = extra_clones.remove(&key) {
+                combined.seen = combined.seen.saturating_add(ex.seen);
+                combined.priv_sum = combined.priv_sum.saturating_add(ex.priv_sum);
+                if ex.max_shared > combined.max_shared {
+                    combined.max_shared = ex.max_shared;
+                }
+                if ex.refcnt > combined.refcnt {
+                    combined.refcnt = ex.refcnt;
+                }
+            }
+            if combined.seen >= combined.refcnt {
+                reclaimable = reclaimable
+                    .saturating_add(combined.max_shared)
+                    .saturating_add(combined.priv_sum);
+            } else {
+                reclaimable = reclaimable.saturating_add(combined.priv_sum);
+                shared = shared.saturating_add(combined.max_shared);
+            }
+        }
+
+        for (_key, c) in extra_clones {
+            if c.seen >= c.refcnt {
+                reclaimable = reclaimable
+                    .saturating_add(c.max_shared)
+                    .saturating_add(c.priv_sum);
+            } else {
+                reclaimable = reclaimable.saturating_add(c.priv_sum);
+                shared = shared.saturating_add(c.max_shared);
+            }
+        }
+
+        SpaceStats {
+            apparent_bytes: self.apparent_bytes,
+            reclaimable_bytes: reclaimable,
+            shared_bytes: shared,
+            file_count: self.file_count,
+            read_errors: self.read_errors,
+        }
+    }
+}
+
+/// Remove redundant child paths when an ancestor path is already in the list,
+/// preventing double-counting the same files as multiple links/clones.
+pub fn deduplicate_paths(paths: &[PathBuf]) -> Vec<PathBuf> {
+    let mut normalized: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(paths.len());
+    for p in paths {
+        let canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+        normalized.push((canon, p.clone()));
+    }
+    normalized.sort_by_key(|(c, _)| c.components().count());
+
+    let mut kept_canon: Vec<PathBuf> = Vec::new();
+    let mut kept_orig: Vec<PathBuf> = Vec::new();
+    for (canon, orig) in normalized {
+        if kept_canon.iter().any(|parent| canon.starts_with(parent)) {
+            continue;
+        }
+        kept_canon.push(canon);
+        kept_orig.push(orig);
+    }
+    kept_orig
+}
+
+/// Measure a single file or directory tree sequentially.
+pub fn scan_path_seq(path: &Path) -> SpaceAccumulator {
+    let mut acc = SpaceAccumulator::new();
+    let Ok(root_meta) = std::fs::symlink_metadata(path) else {
+        acc.record_error();
+        return acc;
+    };
+    if root_meta.file_type().is_symlink() {
+        return acc;
+    }
+    if root_meta.file_type().is_file() {
+        acc.record_file(path, &root_meta);
+        return acc;
+    }
+
+    for entry in WalkDir::new(path)
+        .follow_links(false)
+        .same_file_system(true)
+    {
+        match entry {
+            Ok(ent) => {
+                if !ent.file_type().is_file() {
+                    continue;
+                }
+                match ent.metadata() {
+                    Ok(meta) => acc.record_file(ent.path(), &meta),
+                    Err(_) => acc.record_error(),
+                }
+            }
+            Err(_) => acc.record_error(),
+        }
+    }
+    acc
+}
+
+/// Measure a path using rayon parallelism across its top-level children.
+pub fn scan_path_parallel(path: &Path) -> SpaceAccumulator {
+    let Ok(root_meta) = std::fs::symlink_metadata(path) else {
+        let mut acc = SpaceAccumulator::new();
+        acc.record_error();
+        return acc;
+    };
+    if root_meta.file_type().is_symlink() {
+        return SpaceAccumulator::new();
+    }
+    if root_meta.file_type().is_file() {
+        let mut acc = SpaceAccumulator::new();
+        acc.record_file(path, &root_meta);
+        return acc;
+    }
+
+    let root_dev = root_meta.dev();
+    let Ok(rd) = std::fs::read_dir(path) else {
+        let mut acc = SpaceAccumulator::new();
+        acc.record_error();
+        return acc;
+    };
+
+    let mut subdirs = Vec::new();
+    let mut root_acc = SpaceAccumulator::new();
+
+    for entry in rd {
+        let Ok(ent) = entry else {
+            root_acc.record_error();
+            continue;
+        };
+        let p = ent.path();
+        let Ok(meta) = std::fs::symlink_metadata(&p) else {
+            root_acc.record_error();
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.dev() != root_dev {
+            continue;
+        }
+        if meta.file_type().is_file() {
+            root_acc.record_file(&p, &meta);
+        } else if meta.file_type().is_dir() {
+            subdirs.push(p);
+        }
+    }
+
+    if subdirs.is_empty() {
+        return root_acc;
+    }
+
+    let sub_acc = subdirs.par_iter().map(|sub| scan_path_seq(sub)).reduce(
+        SpaceAccumulator::new,
+        |mut a, b| {
+            a.merge(&b);
+            a
+        },
+    );
+
+    root_acc.merge(&sub_acc);
+    root_acc
+}
+
+/// Measure multiple paths in parallel, returning per-path stats and their combined total.
+pub fn scan_paths_combined(paths: &[PathBuf]) -> (Vec<(PathBuf, SpaceStats)>, SpaceStats) {
+    let unique = deduplicate_paths(paths);
+    let per_path: Vec<(PathBuf, SpaceAccumulator)> = unique
+        .par_iter()
+        .map(|p| (p.clone(), scan_path_parallel(p)))
+        .collect();
+
+    let mut combined = SpaceAccumulator::new();
+    let mut results = Vec::with_capacity(per_path.len());
+    for (p, acc) in &per_path {
+        results.push((p.clone(), acc.finalize()));
+        combined.merge(acc);
+    }
+    (results, combined.finalize())
+}
+
+pub fn volume_space(path: &Path) -> Option<VolumeSpace> {
+    let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
+    if rc != 0 {
+        return None;
+    }
+    let frsize = if stat.f_frsize > 0 {
+        stat.f_frsize as u64
+    } else {
+        stat.f_bsize as u64
+    };
+    let total = (stat.f_blocks as u64).saturating_mul(frsize);
+    let avail = (stat.f_bavail as u64).saturating_mul(frsize);
+    let used = total.saturating_sub(avail);
+    Some(VolumeSpace {
+        total_bytes: total,
+        available_bytes: avail,
+        used_bytes: used,
+    })
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ApfsAttrs {
+    private_size: u64,
+    clone_id: u64,
+    clone_refcnt: u32,
+}
+
+enum ApfsQueryResult {
+    Supported(ApfsAttrs),
+    Unsupported,
+    Error,
+}
+
+#[cfg(target_os = "macos")]
+fn query_apfs_attrs(path: &Path) -> ApfsQueryResult {
+    const ATTR_BIT_MAP_COUNT: u16 = 5;
+    const ATTR_CMN_RETURNED_ATTRS: u32 = 0x8000_0000;
+    const ATTR_CMNEXT_PRIVATESIZE: u32 = 0x0000_0008;
+    const ATTR_CMNEXT_CLONEID: u32 = 0x0000_0100;
+    const ATTR_CMNEXT_CLONE_REFCNT: u32 = 0x0000_1000;
+    const FSOPT_NOFOLLOW: u32 = 0x0000_0001;
+    const FSOPT_PACK_INVAL_ATTRS: u32 = 0x0000_0008;
+    const FSOPT_ATTR_CMN_EXTENDED: u32 = 0x0000_0020;
+
+    #[repr(C)]
+    struct AttrList {
+        bitmapcount: u16,
+        reserved: u16,
+        commonattr: u32,
+        volattr: u32,
+        dirattr: u32,
+        fileattr: u32,
+        forkattr: u32,
+    }
+
+    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+        return ApfsQueryResult::Error;
+    };
+
+    let mut list = AttrList {
+        bitmapcount: ATTR_BIT_MAP_COUNT,
+        reserved: 0,
+        commonattr: ATTR_CMN_RETURNED_ATTRS,
+        volattr: 0,
+        dirattr: 0,
+        fileattr: 0,
+        forkattr: ATTR_CMNEXT_PRIVATESIZE | ATTR_CMNEXT_CLONEID | ATTR_CMNEXT_CLONE_REFCNT,
+    };
+
+    // Response layout with FSOPT_PACK_INVAL_ATTRS:
+    //   0..4   u32 len
+    //   4..24  attribute_set_t returned (5 x u32: common, vol, dir, file, fork)
+    //   24..32 u64 ATTR_CMNEXT_PRIVATESIZE
+    //   32..40 u64 ATTR_CMNEXT_CLONEID
+    //   40..44 u32 ATTR_CMNEXT_CLONE_REFCNT
+    let mut buf = [0u8; 64];
+    let rc = unsafe {
+        libc::getattrlist(
+            c_path.as_ptr(),
+            (&mut list as *mut AttrList).cast::<libc::c_void>(),
+            buf.as_mut_ptr().cast::<libc::c_void>(),
+            buf.len(),
+            FSOPT_NOFOLLOW | FSOPT_ATTR_CMN_EXTENDED | FSOPT_PACK_INVAL_ATTRS,
+        )
+    };
+    if rc != 0 {
+        let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        if errno == libc::ENOTSUP || errno == libc::EOPNOTSUPP || errno == libc::EINVAL {
+            return ApfsQueryResult::Unsupported;
+        }
+        return ApfsQueryResult::Error;
+    }
+
+    let len = u32::from_ne_bytes(buf[0..4].try_into().unwrap()) as usize;
+    if len < 44 {
+        return ApfsQueryResult::Unsupported;
+    }
+    let ret_fork = u32::from_ne_bytes(buf[20..24].try_into().unwrap());
+    if (ret_fork & ATTR_CMNEXT_PRIVATESIZE) == 0 {
+        return ApfsQueryResult::Unsupported;
+    }
+
+    let private_size = u64::from_ne_bytes(buf[24..32].try_into().unwrap());
+    let clone_id = if (ret_fork & ATTR_CMNEXT_CLONEID) != 0 {
+        u64::from_ne_bytes(buf[32..40].try_into().unwrap())
+    } else {
+        0
+    };
+    let clone_refcnt = if (ret_fork & ATTR_CMNEXT_CLONE_REFCNT) != 0 {
+        u32::from_ne_bytes(buf[40..44].try_into().unwrap())
+    } else {
+        1
+    };
+
+    ApfsQueryResult::Supported(ApfsAttrs {
+        private_size,
+        clone_id,
+        clone_refcnt,
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn query_apfs_attrs(_path: &Path) -> ApfsQueryResult {
+    ApfsQueryResult::Unsupported
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::{self, File};
+    use std::io::Write;
+    use tempfile::TempDir;
+
+    #[test]
+    fn hardlinks_are_only_reclaimable_when_all_links_deleted() {
+        let dir = TempDir::new().unwrap();
+        let d1 = dir.path().join("d1");
+        let d2 = dir.path().join("d2");
+        fs::create_dir_all(&d1).unwrap();
+        fs::create_dir_all(&d2).unwrap();
+
+        let f1 = d1.join("blob.bin");
+        let f2 = d2.join("blob.bin");
+        let payload = vec![0xABu8; 256 * 1024];
+        File::create(&f1).unwrap().write_all(&payload).unwrap();
+        fs::hard_link(&f1, &f2).unwrap();
+
+        let a1 = scan_path_seq(&d1);
+        let s1 = a1.finalize();
+        assert_eq!(s1.file_count, 1);
+        assert!(s1.apparent_bytes >= 256 * 1024);
+        assert_eq!(
+            s1.reclaimable_bytes, 0,
+            "deleting one hardlink frees 0 bytes"
+        );
+        assert_eq!(s1.shared_bytes, s1.apparent_bytes);
+
+        let a2 = scan_path_seq(&d2);
+        let mut combined = a1;
+        combined.merge(&a2);
+        let sc = combined.finalize();
+        assert_eq!(sc.file_count, 2);
+        assert_eq!(sc.reclaimable_bytes, s1.apparent_bytes);
+        assert_eq!(sc.shared_bytes, 0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn apfs_clones_account_for_single_and_combined_deletion() {
+        use std::process::Command;
+
+        let dir = TempDir::new().unwrap();
+        let d1 = dir.path().join("clone1");
+        let d2 = dir.path().join("clone2");
+        fs::create_dir_all(&d1).unwrap();
+        fs::create_dir_all(&d2).unwrap();
+
+        let f1 = d1.join("big.bin");
+        let f2 = d2.join("big.bin");
+        let payload = vec![0x5Au8; 1024 * 1024];
+        File::create(&f1).unwrap().write_all(&payload).unwrap();
+
+        let status = Command::new("/bin/cp")
+            .args(["-c"])
+            .arg(&f1)
+            .arg(&f2)
+            .status()
+            .unwrap();
+        if !status.success() {
+            // Non-APFS temp volume (rare on macOS): skip clone assertion.
+            return;
+        }
+
+        let acc1 = scan_path_seq(&d1);
+        let s1 = acc1.finalize();
+        assert_eq!(s1.reclaimable_bytes, 0, "one clone of two frees 0 bytes");
+        assert!(s1.shared_bytes >= 1024 * 1024);
+
+        let acc2 = scan_path_seq(&d2);
+        let mut combined = acc1;
+        combined.merge(&acc2);
+        let sc = combined.finalize();
+        assert!(
+            sc.reclaimable_bytes >= 1024 * 1024,
+            "deleting both clones frees the full extent"
+        );
+        assert_eq!(sc.shared_bytes, 0);
+        assert!(sc.apparent_bytes >= 2 * 1024 * 1024);
+    }
+
+    #[test]
+    fn deduplicates_nested_paths() {
+        let dir = TempDir::new().unwrap();
+        let child = dir.path().join("a/b");
+        fs::create_dir_all(&child).unwrap();
+        let out = deduplicate_paths(&[child.clone(), dir.path().to_path_buf(), child]);
+        assert_eq!(out.len(), 1);
+    }
+}
