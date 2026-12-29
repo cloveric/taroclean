@@ -25,7 +25,7 @@ fn run_with_fake_home(home: &Path, args: &[&str]) -> std::process::Output {
 }
 
 #[test]
-fn scan_and_clean_tarobird_and_build_artifacts_safely() {
+fn scan_and_clean_respects_all_hard_safety_guards() {
     let fake_home = TempDir::new().unwrap();
     let h = fake_home.path();
 
@@ -35,11 +35,19 @@ fn scan_and_clean_tarobird_and_build_artifacts_safely() {
     fs::write(upd_root.join(".maintenance.lock"), b"").unwrap();
     write_blob(&upd_root.join("old-sandbox-1/payload.bin"), 200 * 1024);
 
-    // Held sandbox with OWNER-HOLD.json must stay protected!
+    // Held sandbox with OWNER-HOLD.json must stay hard-protected even with --force!
     write_blob(&upd_root.join("held-sandbox/payload.bin"), 200 * 1024);
     fs::write(upd_root.join("held-sandbox/OWNER-HOLD.json"), b"{}").unwrap();
 
-    // 2. Rust Cargo target + Swift .build + Android Gradle build under ~/work
+    // Pending activation sandbox must stay hard-protected even with --force!
+    write_blob(&upd_root.join("pending-act/payload.bin"), 200 * 1024);
+    fs::write(
+        upd_root.join("pending-act/activation.json"),
+        br#"{"status":"installing"}"#,
+    )
+    .unwrap();
+
+    // 2. Rust Cargo target + Swift .build + Android Gradle build + custom Xcode DerivedData
     let rust_proj = h.join("work/sample-rust");
     fs::create_dir_all(rust_proj.join("target/debug")).unwrap();
     fs::write(rust_proj.join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
@@ -54,13 +62,18 @@ fn scan_and_clean_tarobird_and_build_artifacts_safely() {
     .unwrap();
     write_blob(&swift_proj.join(".build/arm64/bin"), 150 * 1024);
 
+    // Real Gradle build output (has `outputs/` marker) -> cleanable
     let android_proj = h.join("work/sample-android/android");
-    fs::create_dir_all(android_proj.join("app/build")).unwrap();
+    fs::create_dir_all(android_proj.join("app/build/outputs")).unwrap();
     fs::write(android_proj.join("settings.gradle.kts"), "").unwrap();
     fs::write(android_proj.join("app/build.gradle.kts"), "").unwrap();
-    write_blob(&android_proj.join("app/build/out.apk"), 250 * 1024);
+    write_blob(&android_proj.join("app/build/outputs/out.apk"), 250 * 1024);
 
-    // Custom Xcode -derivedDataPath directory
+    // Non-Gradle `build/` directory next to gradle file (NO Gradle output markers) -> must NOT be deleted!
+    let custom_scripts_build = android_proj.join("build");
+    write_blob(&custom_scripts_build.join("my_custom_script.sh"), 4096);
+
+    // Custom Xcode -derivedDataPath directory -> cleanable
     let custom_dd = h.join("dev-cache/dd-ios");
     fs::create_dir_all(custom_dd.join("Build/Intermediates.noindex")).unwrap();
     fs::create_dir_all(custom_dd.join("ModuleCache.noindex")).unwrap();
@@ -69,16 +82,55 @@ fn scan_and_clean_tarobird_and_build_artifacts_safely() {
         180 * 1024,
     );
 
-    // 3. TaroBird host SQLite backups (keep_backups defaults to 2 -> oldest 1 of 3 should be cleanable)
+    // 3. TaroBird host SQLite backups:
+    //    - 3 auto-*.sqlite (keep newest 2 -> oldest 1 cleanable)
+    //    - 1 manual named backup folder -> NEVER auto-deleted even with --force!
     let backups = h.join("Library/Application Support/com.tarocub.client/host/backups");
+    write_blob(
+        &backups.join("before-host-restart-20261020/data.bin"),
+        100 * 1024,
+    );
     write_blob(&backups.join("auto-2026-12-01.sqlite"), 100 * 1024);
     std::thread::sleep(std::time::Duration::from_millis(20));
     write_blob(&backups.join("auto-2026-12-02.sqlite"), 100 * 1024);
     std::thread::sleep(std::time::Duration::from_millis(20));
     write_blob(&backups.join("auto-2026-12-03.sqlite"), 100 * 1024);
 
-    // Scan with --min-age 0 and --json
-    let out = run_with_fake_home(h, &["scan", "--min-age", "0", "--json"]);
+    // 4. Scratch .noindex containing a nested Git repo with unpushed local commit -> HARD-LOCKED!
+    let scratch_git = h.join("dev-cache/my-work.noindex");
+    let nested_repo = scratch_git.join("repo");
+    fs::create_dir_all(&nested_repo).unwrap();
+    let git_ok = Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&nested_repo)
+        .status()
+        .is_ok_and(|s| s.success());
+    if git_ok {
+        Command::new("git")
+            .args(["config", "user.name", "Test"])
+            .current_dir(&nested_repo)
+            .status()
+            .unwrap();
+        Command::new("git")
+            .args(["config", "user.email", "test@example.com"])
+            .current_dir(&nested_repo)
+            .status()
+            .unwrap();
+        write_blob(&nested_repo.join("work.rs"), 16 * 1024);
+        Command::new("git")
+            .args(["add", "."])
+            .current_dir(&nested_repo)
+            .status()
+            .unwrap();
+        Command::new("git")
+            .args(["commit", "-q", "-m", "unpushed local commit"])
+            .current_dir(&nested_repo)
+            .status()
+            .unwrap();
+    }
+
+    // Scan with --all --force --json (even --force MUST keep hard locks intact!)
+    let out = run_with_fake_home(h, &["scan", "--all", "--force", "--json"]);
     assert!(
         out.status.success(),
         "scan failed: {}",
@@ -86,34 +138,68 @@ fn scan_and_clean_tarobird_and_build_artifacts_safely() {
     );
     let report: Value = serde_json::from_slice(&out.stdout).unwrap();
     let candidates = report["candidates"].as_array().unwrap();
-    assert!(
-        candidates.len() >= 7,
-        "expected >=7 candidates, got {}",
-        candidates.len()
-    );
 
-    // Verify OWNER-HOLD.json item is protected
+    // OWNER-HOLD.json must be hard-protected even under --force
     let held = candidates
         .iter()
         .find(|c| c["label"].as_str().unwrap_or("").contains("held-sandbox"))
         .expect("held-sandbox should be listed");
+    assert_eq!(held["hard_protected"].as_bool(), Some(true));
     assert_eq!(held["protected_reason"].as_str(), Some("OWNER-HOLD.json"));
 
-    // Dry-run clean should delete nothing
-    let dry = run_with_fake_home(h, &["clean", "--min-age", "0", "--dry-run", "--json"]);
+    // Pending activation must be hard-protected even under --force
+    let pending = candidates
+        .iter()
+        .find(|c| c["label"].as_str().unwrap_or("").contains("pending-act"))
+        .expect("pending-act should be listed");
+    assert_eq!(pending["hard_protected"].as_bool(), Some(true));
+
+    // Manual backup must be hard-protected even under --force
+    let manual = candidates
+        .iter()
+        .find(|c| {
+            c["label"]
+                .as_str()
+                .unwrap_or("")
+                .contains("before-host-restart")
+        })
+        .expect("manual backup should be listed");
+    assert_eq!(manual["hard_protected"].as_bool(), Some(true));
+
+    // Nested git repo with unpushed commit must be hard-protected even under --force
+    if git_ok {
+        let sg = candidates
+            .iter()
+            .find(|c| {
+                c["label"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("my-work.noindex")
+            })
+            .expect("my-work.noindex should be listed");
+        assert_eq!(sg["hard_protected"].as_bool(), Some(true));
+        assert!(
+            sg["protected_reason"]
+                .as_str()
+                .unwrap_or("")
+                .contains("unpushed")
+        );
+    }
+
+    // Dry-run clean deletes nothing
+    let dry = run_with_fake_home(h, &["clean", "--all", "--force", "--dry-run", "--json"]);
     assert!(dry.status.success());
     assert!(upd_root.join("old-sandbox-1").exists());
     assert!(rust_proj.join("target").exists());
 
-    // Actual clean with --apply --yes
+    // Execute clean with --all --force --apply --yes
     let clean = run_with_fake_home(
         h,
         &[
             "clean",
             "--category",
-            "updates,builds,snapshots",
-            "--min-age",
-            "0",
+            "updates,builds,snapshots,scratch",
+            "--force",
             "--apply",
             "--yes",
             "--json",
@@ -125,6 +211,10 @@ fn scan_and_clean_tarobird_and_build_artifacts_safely() {
         String::from_utf8_lossy(&clean.stderr)
     );
 
+    // Bare `clean --apply` without explicit --category or --all must be refused!
+    let bare = run_with_fake_home(h, &["clean", "--apply", "--yes"]);
+    assert!(!bare.status.success());
+
     // Cleanable artifacts removed
     assert!(!upd_root.join("old-sandbox-1").exists());
     assert!(!rust_proj.join("target").exists());
@@ -133,12 +223,22 @@ fn scan_and_clean_tarobird_and_build_artifacts_safely() {
     assert!(!custom_dd.exists());
     assert!(!backups.join("auto-2026-12-01.sqlite").exists());
 
-    // Protected artifacts preserved!
+    // ALL hard-protected & non-build artifacts preserved!
     assert!(upd_root.join(".maintenance.lock").exists());
     assert!(upd_root.join("held-sandbox").exists());
+    assert!(upd_root.join("pending-act").exists());
     assert!(rust_proj.join("Cargo.toml").exists());
+    assert!(custom_scripts_build.join("my_custom_script.sh").exists());
+    assert!(
+        backups
+            .join("before-host-restart-20261020/data.bin")
+            .exists()
+    );
     assert!(backups.join("auto-2026-12-02.sqlite").exists());
     assert!(backups.join("auto-2026-12-03.sqlite").exists());
+    if git_ok {
+        assert!(nested_repo.join("work.rs").exists());
+    }
 }
 
 #[test]

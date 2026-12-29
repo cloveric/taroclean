@@ -1,35 +1,40 @@
 # taroclean
 
-A fast, pure-Rust, **APFS clone-aware** disk cleanup CLI built for [TaroBird](https://github.com/cloveric/tarobird) and multi-toolchain macOS development (Rust, Swift, Android/Gradle, Xcode, Node).
+A fast, pure-Rust, **APFS clone-aware** disk cleanup **TUI & CLI** built for [TaroBird](https://github.com/cloveric/tarobird) and multi-toolchain macOS development (Rust, Swift, Android/Gradle, Xcode, Node).
 
 [简体中文说明](./README.zh-CN.md)
 
 ## Why `taroclean`?
 
-Developing TaroBird (and Rust/Swift/Android/Node apps on macOS) quickly accumulates hundreds of gigabytes of update sandboxes, release staging trees, `target/` / `.build/` / Gradle caches, Xcode DerivedData, CoreSimulator artifacts, SQLite backups, and APFS local snapshots.
+Developing TaroBird (and Rust/Swift/Android/Node apps on macOS) quickly accumulates hundreds of gigabytes of update sandboxes, release staging trees, `target/` / `.build/` / Gradle caches, custom Xcode `-derivedDataPath` dirs, CoreSimulator artifacts, SQLite auto-backups, and APFS local snapshots.
 
 Standard `du -sh` also **dramatically misleads on APFS**: Copy-on-Write clones (`cp -c`) and hardlinks can make a folder look like 600+ GiB while deleting it alone frees only 25 GiB — yet deleting the clone siblings together frees 170+ GiB.
 
-`taroclean` solves both:
+`taroclean` solves both with an interactive terminal dashboard and strict multi-layer safety guards:
 
-- **Native APFS Clone & Hardlink Accounting** — Queries macOS `getattrlist(2)` (`ATTR_CMNEXT_PRIVATESIZE`, `ATTR_CMNEXT_CLONEID`, `ATTR_CMNEXT_CLONE_REFCNT`) plus inode link counts in parallel (`rayon`), reporting:
-  - **Apparent** size (like `du`)
-  - **Reclaimable** bytes actually freed if deleted alone
-  - **Shared** bytes held by clones/hardlinks elsewhere
-  - **Combined Reclaimable + Clone Synergy Bonus** when deleting multiple targets together
+- **Full-Screen Interactive TUI (`ratatui`)** — Run `taroclean` in any terminal:
+  - Starts with **0 items pre-selected** so you always have 100% explicit control
+  - Live **Disk Usage Gauge** projecting free space before/after cleanup as you toggle items
+  - Category tabs (`All`, `Updates`, `Builds`, `Xcode`, `Snapshots`, `Caches`, `Node`, `Scratch`), fuzzy filter (`/`), sorting (`s`), permanent **Pin/Exclude (`x`)** into `config.toml`, soft-guard unlock (`u`), and instant Trash vs Permanent Delete toggle (`t`)
+  - Live **Safety & APFS Inspector** showing exact recursive age, clone synergy bonus, and why each item is safe or locked
+  - Centered confirmation modal listing exact targets + real-time background progress bar + measured before/after `statvfs` disk delta
+- **Native APFS Clone & Hardlink Accounting** — Queries macOS `getattrlist(2)` (`ATTR_CMNEXT_PRIVATESIZE`, `ATTR_CMNEXT_CLONEID`, `ATTR_CMNEXT_CLONE_REFCNT`) plus inode link counts in parallel (`rayon`), reporting **Apparent**, **Reclaimable**, **Shared**, and **Combined Reclaimable + Clone Synergy Bonus**.
 - **TaroBird-Aware + Multi-Toolchain Scanners**:
   - `updates` — `~/tarobird-update.noindex/*`, `~/Library/Application Support/TaroBirdRelease.noindex/{distribution-*,preflight-*,scripts-rc*}` (keeps newest releases & config/receipts), `~/Library/Caches/tarobird-mbp-maintenance.noindex/*`
-  - `builds` — Verified Rust `target/` / `target.noindex/` / `*-target.noindex`, SwiftPM `.build/`, Android Gradle `.gradle/` & `build/`, and custom Xcode `-derivedDataPath` directories (across dev roots and TaroBird bot workspaces)
+  - `builds` — Verified Rust `target/` / `target.noindex/` / `*-target.noindex`, SwiftPM `.build/`, Android Gradle `.gradle/` & output-verified `build/`, and custom Xcode `-derivedDataPath` directories (across dev roots and TaroBird bot workspaces)
   - `xcode` — Xcode `DerivedData`, `DeviceSupport`, `CoreSimulator/Caches`, and unavailable CoreSimulator devices (`xcrun simctl delete unavailable`)
-  - `snapshots` — macOS APFS / Time Machine local snapshots (`tmutil` / `diskutil apfs`) and TaroBird host SQLite auto-backups (keeps newest N)
+  - `snapshots` — macOS APFS / Time Machine local snapshots (`tmutil` / `diskutil apfs`) and rotating `auto-*.sqlite` TaroBird host backups (keeps newest N; manually named backups are hard-locked)
   - `caches` — Cargo, Gradle, npm, Bun, pnpm, SwiftPM, Xcode, Playwright, pip/uv, and `~/Library/Caches/com.taro*`
   - `node` *(opt-in)* — `node_modules/` directories
-  - `scratch` *(opt-in)* — Stale `*.noindex` scratch sandboxes (automatically protects dirty Git repos)
-- **Safety First**:
-  - Read-only `scan` by default; `clean` previews or launches an interactive picker unless `--apply --yes` is explicitly given
-  - Respects `min_age` (default `6h`), `OWNER-HOLD.json`, active `.maintenance.lock` (`flock`), running build tools (`cargo`, `rustc`, `swiftc`, `xcodebuild`, `gradle`, `tauri`), and dirty Git working trees
-  - Optional `--trash` mode using macOS `/usr/bin/trash` (with `.noindex` envelope wrapping for `.app` bundles so Spotlight doesn't re-index them)
-  - Hard refusals on `/`, `$HOME`, `/Applications`, `/System`, and symlinks
+  - `scratch` *(opt-in)* — Stale `*.noindex` scratch sandboxes
+- **Defense-in-Depth Anti-Accidental-Deletion Guards**:
+  - **Hard Locks (never bypassed even by `--force`)**:
+    - Nested Git repo audit (up to depth 3): protects repos with uncommitted changes, **unpushed local commits**, or stashes
+    - Active process detection via `/bin/ps` + `lsof -d cwd,txt` (protects open shells, editors, daemons, and running builders)
+    - `OWNER-HOLD.json` (ancestors + nested), active `.maintenance.lock` (`flock`), pending TaroBird `activation.json`, manually named backups, and latest retained releases/backups
+    - Hard filesystem refusals on `/`, `$HOME`, `/Applications`, `/System`, `~/Desktop`, `~/Documents`, `~/.ssh`, `~/.gnupg`, `~/Library/Keychains`, and symlinks
+  - **Exact Recursive Age**: Tracks the newest mtime of *every* file inside each subtree during the APFS walk (default `min_age = 6h`)
+  - **TOCTOU Pre-Delete Re-Verification**: Right before removing each item, re-verifies `(st_dev, st_ino)` identity, active processes, and hold receipts
 
 ## Installation
 
@@ -48,20 +53,21 @@ cargo install --path .
 ## Quick Start
 
 ```bash
-# 1. Read-only scan of all default safe categories
+# 1. Launch full-screen interactive TUI dashboard (default in a terminal)
 taroclean
-taroclean scan --all                 # also include opt-in categories (node, scratch)
+taroclean ui --trash                 # start TUI in macOS Trash mode
+
+# 2. Fast pipeable CLI scan report (read-only)
+taroclean scan
+taroclean scan --all                 # include opt-in categories (node, scratch)
 taroclean scan --min-age 0 --json    # machine-readable JSON report
 
-# 2. Interactive cleanup (multi-select + live combined APFS reclaimable estimate)
-taroclean clean
-
-# 3. Non-interactive cleanup (dry-run first, then apply)
+# 3. Scriptable CLI cleanup (dry-run first, then apply)
 taroclean clean --category updates,builds,xcode --dry-run
 taroclean clean --category updates,builds,xcode --apply --yes
 taroclean clean --trash --apply      # move to macOS Trash instead of permanent delete
 
-# 4. Exact APFS clone + hardlink space estimator (replaces ad-hoc `du` / scripts)
+# 4. Exact APFS clone + hardlink space estimator
 taroclean freed ~/tarobird-update.noindex ~/dev-cache/my-target.noindex --breakdown
 
 # 5. Inspect, delete, or thin macOS APFS local snapshots & TaroBird host backups
@@ -77,28 +83,26 @@ taroclean config init
 taroclean config show
 ```
 
-## Configuration
+## TUI Keyboard Shortcuts
 
-Run `taroclean config init` to generate `~/.config/taroclean/config.toml`:
-
-```toml
-dev_roots = ["~/work", "~/projects", "~/dev-cache"]
-scratch_roots = ["~/dev-cache"]
-tarobird_update_root = "~/tarobird-update.noindex"
-tarobird_release_root = "~/Library/Application Support/TaroBirdRelease.noindex"
-tarobird_maintenance_root = "~/Library/Caches/tarobird-mbp-maintenance.noindex"
-tarobird_host_root = "~/Library/Application Support/com.tarocub.client/host"
-exclude_paths = []
-min_age = "6h"
-keep_backups = 2
-keep_releases = 1
-max_depth = 5
-```
+| Key | Action |
+|---|---|
+| `↑` / `↓` or `j` / `k` | Move selection |
+| `Space` | Toggle item for cleanup |
+| `Tab` / `←` `→` / `1`–`8` | Switch category tab |
+| `a` / `n` | Select all / none in current tab |
+| `/` | Live filter by path, label, category, or lock reason |
+| `s` | Cycle sort (`Reclaimable` / `Apparent` / `Age` / `Name`) |
+| `p` | Show / hide protected items |
+| `t` | Switch Permanent Delete ↔ macOS Trash |
+| `r` | Rescan disk |
+| `Enter` / `d` | Open confirmation modal & clean |
+| `q` / `Esc` | Quit |
 
 ## Platform Support
 
-- **macOS (Apple Silicon & Intel)**: Full support including native APFS `getattrlist` clone accounting, `/usr/bin/trash`, `tmutil` / `diskutil apfs` snapshot management, and `xcrun simctl`.
-- **Linux / other Unix**: Compiles and runs cleanly with inode hardlink deduplication and cross-platform build/cache scanners.
+- **macOS (Apple Silicon & Intel)**: Full support including native APFS `getattrlist` clone accounting, `lsof` active-CWD protection, `/usr/bin/trash`, `tmutil` / `diskutil apfs` snapshot management, and `xcrun simctl`.
+- **Linux / other Unix**: Compiles and runs cleanly with inode hardlink deduplication, full Ratatui TUI, and cross-platform build/cache scanners.
 
 ## License
 

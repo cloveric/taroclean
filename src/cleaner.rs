@@ -1,11 +1,11 @@
 use crate::apfs::{SpaceStats, scan_path_parallel, scan_paths_combined, volume_space};
-use crate::cli::{CleanArgs, ConfigAction, FreedArgs, ScanArgs, SnapshotAction, TopArgs};
+use crate::cli::{CleanArgs, ConfigAction, FreedArgs, ScanArgs, SnapshotAction, TopArgs, UiArgs};
 use crate::config::Config;
 use crate::format::{
     format_age, format_bytes, format_bytes_signed, format_count, parse_duration_spec,
     parse_size_spec, shorten_home,
 };
-use crate::safety::remove_path;
+use crate::safety::{ActivitySnapshot, remove_path, verify_before_delete};
 use crate::scanner::snapshots::{
     delete_local_snapshot, list_local_snapshots, thin_local_snapshots,
 };
@@ -13,14 +13,14 @@ use crate::scanner::{
     ActionKind, Candidate, Category, ScanOptions, ScanReport, combine_candidates, run_scan,
 };
 use anyhow::{Context, Result, bail};
-use dialoguer::{Confirm, MultiSelect};
 use indicatif::{ProgressBar, ProgressStyle};
 use owo_colors::{OwoColorize, Stream, Style};
 use rayon::prelude::*;
 use serde::Serialize;
-use std::io::IsTerminal;
+use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::mpsc::Sender;
 use std::time::Duration;
 
 fn resolve_categories(explicit: &[Category], all: bool) -> Vec<Category> {
@@ -34,19 +34,42 @@ fn resolve_categories(explicit: &[Category], all: bool) -> Vec<Category> {
     }
 }
 
+pub fn cmd_ui(cfg: &Config, args: UiArgs) -> Result<()> {
+    if !(io::stdin().is_terminal() && io::stdout().is_terminal()) {
+        bail!(
+            "interactive TUI requires a terminal (use `taroclean scan` or `taroclean clean --apply` in non-interactive shells)"
+        );
+    }
+    let min_age_str = args.min_age.as_deref().unwrap_or(&cfg.min_age);
+    let min_age = parse_duration_spec(min_age_str)?;
+    let categories = if args.category.is_empty() {
+        Category::ALL.to_vec()
+    } else {
+        args.category
+    };
+    let opts = ScanOptions {
+        categories,
+        min_age,
+        ignore_age: args.force,
+        extra_roots: args.root,
+        show_progress: false,
+    };
+    crate::tui::run_tui(cfg.clone(), opts, args.trash)
+}
+
 pub fn cmd_scan(cfg: &Config, args: ScanArgs) -> Result<()> {
     let min_age_str = args.min_age.as_deref().unwrap_or(&cfg.min_age);
     let min_age = parse_duration_spec(min_age_str)?;
     let min_size = parse_size_spec(&args.min_size)?;
     let categories = resolve_categories(&args.category, args.all);
-    let show_progress = !args.json && std::io::stderr().is_terminal();
+    let show_progress = !args.json && io::stderr().is_terminal();
 
     let report = run_scan(
         cfg,
         &ScanOptions {
             categories,
             min_age,
-            force: args.force,
+            ignore_age: args.force,
             extra_roots: args.root,
             show_progress,
         },
@@ -61,41 +84,80 @@ pub fn cmd_scan(cfg: &Config, args: ScanArgs) -> Result<()> {
     Ok(())
 }
 
+fn render_bar(ratio: f64, width: usize) -> String {
+    let filled = ((ratio.clamp(0.0, 1.0) * width as f64).round() as usize).min(width);
+    format!("{}{}", "█".repeat(filled), "░".repeat(width - filled))
+}
+
 pub fn print_scan_report(report: &ScanReport, min_display_size: u64) {
     let home = crate::config::home_dir();
+    let rule = "─".repeat(78);
+
+    let box_inner_w = 78usize;
+    let title_plain = format!(
+        " taroclean v{} · APFS Clone-Aware Disk Audit (read-only)",
+        env!("CARGO_PKG_VERSION")
+    );
+    let title_pad = " ".repeat(box_inner_w.saturating_sub(title_plain.chars().count()));
     println!(
-        "{} {}",
+        "{}",
+        format!("╭{}╮", "─".repeat(box_inner_w)).if_supports_color(Stream::Stdout, |t| t.dimmed())
+    );
+    println!(
+        "{} {} {} {}{}{}",
+        "│".if_supports_color(Stream::Stdout, |t| t.dimmed()),
         "taroclean".if_supports_color(Stream::Stdout, |t| t.style(Style::new().bold().cyan())),
-        "scan report (read-only)".if_supports_color(Stream::Stdout, |t| t.dimmed())
+        format!("v{}", env!("CARGO_PKG_VERSION")).if_supports_color(Stream::Stdout, |t| t.dimmed()),
+        "· APFS Clone-Aware Disk Audit (read-only)"
+            .if_supports_color(Stream::Stdout, |t| t.dimmed()),
+        title_pad,
+        "│".if_supports_color(Stream::Stdout, |t| t.dimmed()),
     );
 
     if let Some(vs) = volume_space(&home) {
-        let pct = if vs.total_bytes > 0 {
-            (vs.used_bytes as f64 / vs.total_bytes as f64) * 100.0
+        let ratio = if vs.total_bytes > 0 {
+            vs.used_bytes as f64 / vs.total_bytes as f64
         } else {
             0.0
         };
+        let bar = render_bar(ratio, 22);
+        let free_s = format_bytes(vs.available_bytes);
+        let total_s = format_bytes(vs.total_bytes);
+        let disk_plain = format!(
+            " Disk [{bar}] {:>5.1}% used · {free_s} free / {total_s} total",
+            ratio * 100.0
+        );
+        let disk_pad = " ".repeat(box_inner_w.saturating_sub(disk_plain.chars().count()));
         println!(
-            "Disk: {} available / {} total ({:.1}% used)",
-            format_bytes(vs.available_bytes)
-                .if_supports_color(Stream::Stdout, |t| t.style(Style::new().bold().green())),
-            format_bytes(vs.total_bytes),
-            pct
+            "{} Disk [{}] {:>5.1}% used · {} free / {} total{}{}",
+            "│".if_supports_color(Stream::Stdout, |t| t.dimmed()),
+            bar.if_supports_color(Stream::Stdout, |t| t.cyan()),
+            ratio * 100.0,
+            free_s.if_supports_color(Stream::Stdout, |t| t.style(Style::new().bold().green())),
+            total_s,
+            disk_pad,
+            "│".if_supports_color(Stream::Stdout, |t| t.dimmed()),
         );
     }
 
+    println!(
+        "{}",
+        format!("╰{}╯", "─".repeat(box_inner_w)).if_supports_color(Stream::Stdout, |t| t.dimmed())
+    );
+
     if !report.active_builders.is_empty() {
         println!(
-            "{} Active build processes detected: {}",
-            "Warning:".if_supports_color(Stream::Stdout, |t| t.style(Style::new().bold().yellow())),
+            "{} Active build processes detected (protected automatically): {}",
+            "▲ Warning:"
+                .if_supports_color(Stream::Stdout, |t| t.style(Style::new().bold().yellow())),
             report.active_builders.join(", ")
         );
     }
 
     if !report.local_snapshots.is_empty() {
         println!(
-            "{} {} APFS local snapshot(s) present on volume — deleted files may remain pinned until snapshots are removed/thinned (`taroclean snapshots`).",
-            "Note:".if_supports_color(Stream::Stdout, |t| t.style(Style::new().bold().yellow())),
+            "{} {} APFS local snapshot(s) present — deleted files may remain pinned until snapshots are removed/thinned (`taroclean snapshots`).",
+            "● Note:".if_supports_color(Stream::Stdout, |t| t.style(Style::new().bold().yellow())),
             report.local_snapshots.len()
         );
     }
@@ -105,12 +167,60 @@ pub fn print_scan_report(report: &ScanReport, min_display_size: u64) {
     if report.candidates.is_empty() {
         println!(
             "{}",
-            "No matching cache, build, or snapshot items found."
+            "✓ No matching cache, build, or snapshot items found."
                 .if_supports_color(Stream::Stdout, |t| t.green())
         );
         return;
     }
 
+    // Category overview table
+    println!(
+        "  {:<11} {:>7} {:>7} {:>12} {:>12} {:>12}",
+        "CATEGORY".if_supports_color(Stream::Stdout, |t| t.style(Style::new().bold().cyan())),
+        "CLEAN".if_supports_color(Stream::Stdout, |t| t.style(Style::new().bold().cyan())),
+        "LOCKED".if_supports_color(Stream::Stdout, |t| t.style(Style::new().bold().cyan())),
+        "RECLAIMABLE".if_supports_color(Stream::Stdout, |t| t.style(Style::new().bold().cyan())),
+        "APPARENT".if_supports_color(Stream::Stdout, |t| t.style(Style::new().bold().cyan())),
+        "SYNERGY".if_supports_color(Stream::Stdout, |t| t.style(Style::new().bold().cyan())),
+    );
+    println!(
+        "  {}",
+        "─"
+            .repeat(66)
+            .if_supports_color(Stream::Stdout, |t| t.dimmed())
+    );
+
+    for &cat in Category::ALL {
+        let items: Vec<&Candidate> = report
+            .candidates
+            .iter()
+            .filter(|c| c.category == cat)
+            .collect();
+        if items.is_empty() {
+            continue;
+        }
+        let cleanable: Vec<&Candidate> =
+            items.iter().copied().filter(|c| c.is_cleanable()).collect();
+        let locked = items.len().saturating_sub(cleanable.len());
+        let (comb, _, syn) = combine_candidates(cleanable.iter().copied());
+        let syn_str = if syn > 0 {
+            format!("+{}", format_bytes(syn))
+        } else {
+            "-".to_string()
+        };
+        println!(
+            "  {:<11} {:>7} {:>7} {:>12} {:>12} {:>12}",
+            cat.label(),
+            cleanable.len(),
+            locked,
+            format_bytes(comb.reclaimable_bytes).if_supports_color(Stream::Stdout, |t| t.green()),
+            format_bytes(comb.apparent_bytes),
+            syn_str.if_supports_color(Stream::Stdout, |t| t.cyan()),
+        );
+    }
+    println!();
+
+    // Detailed per-category sections
     for &cat in Category::ALL {
         let items: Vec<&Candidate> = report
             .candidates
@@ -159,7 +269,7 @@ pub fn print_scan_report(report: &ScanReport, min_display_size: u64) {
             }
 
             let size_col = if is_non_path {
-                format!("{:>10}", "snapshot")
+                format!("{:>10}", "action")
             } else {
                 format!("{:>10}", format_bytes(item.stats.reclaimable_bytes))
             };
@@ -188,12 +298,22 @@ pub fn print_scan_report(report: &ScanReport, min_display_size: u64) {
             };
 
             let status = match &item.protected_reason {
+                Some(reason) if item.hard_protected => format!(
+                    " {}",
+                    format!("[LOCKED: {reason}]").if_supports_color(Stream::Stdout, |t| t.red())
+                ),
                 Some(reason) => format!(
                     " {}",
-                    format!("[protected: {reason}]")
+                    format!("[guarded: {reason}]")
                         .if_supports_color(Stream::Stdout, |t| t.yellow())
                 ),
-                None => String::new(),
+                None => match &item.note {
+                    Some(n) => format!(
+                        " {}",
+                        format!("({n})").if_supports_color(Stream::Stdout, |t| t.cyan())
+                    ),
+                    None => String::new(),
+                },
             };
 
             let colored_size = if item.is_cleanable() {
@@ -221,7 +341,7 @@ pub fn print_scan_report(report: &ScanReport, min_display_size: u64) {
             println!(
                 "  {}",
                 format!(
-                    "... +{} smaller item(s) (< {}, totaling {} reclaimable; pass `--min-size 0` to list all)",
+                    "… +{} smaller item(s) (< {}, {} reclaimable; pass `--min-size 0` to list all)",
                     hidden_count,
                     format_bytes(min_display_size),
                     format_bytes(hidden_bytes)
@@ -237,15 +357,24 @@ pub fn print_scan_report(report: &ScanReport, min_display_size: u64) {
         .iter()
         .filter(|c| c.is_cleanable())
         .count();
-    let protected_count = report.candidates.len().saturating_sub(cleanable_count);
+    let hard_locked_count = report
+        .candidates
+        .iter()
+        .filter(|c| c.hard_protected)
+        .count();
+    let soft_locked_count = report
+        .candidates
+        .len()
+        .saturating_sub(cleanable_count + hard_locked_count);
 
+    println!("{}", rule.if_supports_color(Stream::Stdout, |t| t.dimmed()));
     println!(
         "{}",
         "Summary".if_supports_color(Stream::Stdout, |t| t.bold())
     );
     println!(
-        "  Cleanable items:      {} ({} protected/skipped)",
-        cleanable_count, protected_count
+        "  Items:                {} cleanable · {} hard-locked · {} recent (< min-age)",
+        cleanable_count, hard_locked_count, soft_locked_count
     );
     println!(
         "  Apparent size:        {} ({} files)",
@@ -259,7 +388,7 @@ pub fn print_scan_report(report: &ScanReport, min_display_size: u64) {
     );
     if report.clone_synergy_bytes > 0 {
         println!(
-            "  Clone synergy bonus:  {} (extra space freed when deleting APFS clone siblings together)",
+            "  APFS clone synergy:   {} (extra space freed when deleting clone siblings together)",
             format!("+{}", format_bytes(report.clone_synergy_bytes))
                 .if_supports_color(Stream::Stdout, |t| t.style(Style::new().bold().cyan()))
         );
@@ -273,10 +402,129 @@ pub fn print_scan_report(report: &ScanReport, min_display_size: u64) {
     }
     println!();
     println!(
-        "Run {} for interactive selection, or {} to clean directly.",
-        "taroclean clean".if_supports_color(Stream::Stdout, |t| t.cyan()),
+        "Run {} for the interactive TUI dashboard, or {} to clean directly.",
+        "taroclean".if_supports_color(Stream::Stdout, |t| t.cyan()),
         "taroclean clean --apply".if_supports_color(Stream::Stdout, |t| t.cyan())
     );
+}
+
+#[derive(Debug, Clone)]
+pub enum CleanProgressEvent {
+    Starting {
+        label: String,
+    },
+    ItemDone {
+        succeeded: bool,
+        skipped: bool,
+    },
+    Finished {
+        succeeded: usize,
+        skipped: usize,
+        failed_list: Vec<(String, String)>,
+    },
+}
+
+pub struct CleanBatchSummary {
+    pub succeeded: usize,
+    pub skipped: usize,
+    pub failed: Vec<(String, String)>,
+}
+
+/// Execute deletion for a batch of verified candidates with fresh TOCTOU safety checks
+/// right before removing each path.
+pub fn execute_clean_batch(
+    items: &[Candidate],
+    use_trash: bool,
+    tx: Option<&Sender<CleanProgressEvent>>,
+) -> CleanBatchSummary {
+    // Capture fresh process/lsof snapshot right before deletion starts!
+    let fresh_activity = ActivitySnapshot::capture();
+
+    let mut succeeded = 0usize;
+    let mut skipped = 0usize;
+    let mut failed: Vec<(String, String)> = Vec::new();
+
+    for item in items {
+        if let Some(ch) = tx {
+            let _ = ch.send(CleanProgressEvent::Starting {
+                label: item.label.clone(),
+            });
+        }
+
+        let res = execute_candidate_safe(item, use_trash, &fresh_activity);
+        match res {
+            Ok(()) => {
+                succeeded += 1;
+                if let Some(ch) = tx {
+                    let _ = ch.send(CleanProgressEvent::ItemDone {
+                        succeeded: true,
+                        skipped: false,
+                    });
+                }
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                let is_skip = msg.starts_with("skipped:") || msg.contains("inode changed");
+                if is_skip {
+                    skipped += 1;
+                }
+                failed.push((item.label.clone(), msg));
+                if let Some(ch) = tx {
+                    let _ = ch.send(CleanProgressEvent::ItemDone {
+                        succeeded: false,
+                        skipped: is_skip,
+                    });
+                }
+            }
+        }
+    }
+
+    if let Some(ch) = tx {
+        let _ = ch.send(CleanProgressEvent::Finished {
+            succeeded,
+            skipped,
+            failed_list: failed.clone(),
+        });
+    }
+
+    CleanBatchSummary {
+        succeeded,
+        skipped,
+        failed,
+    }
+}
+
+fn execute_candidate_safe(
+    item: &Candidate,
+    use_trash: bool,
+    fresh_activity: &ActivitySnapshot,
+) -> Result<()> {
+    if item.hard_protected {
+        bail!(
+            "skipped: hard-protected ({})",
+            item.protected_reason.as_deref().unwrap_or("protected")
+        );
+    }
+    match &item.action {
+        ActionKind::RemovePath { path } => {
+            verify_before_delete(path, item.identity, fresh_activity)?;
+            remove_path(path, use_trash)
+        }
+        ActionKind::RemoveLocalSnapshot { timestamp, .. } => delete_local_snapshot(timestamp),
+        ActionKind::PruneUnavailableSimulators { .. } => {
+            let out = Command::new("/usr/bin/xcrun")
+                .args(["simctl", "delete", "unavailable"])
+                .output()
+                .context("failed to run `xcrun simctl delete unavailable`")?;
+            if !out.status.success() {
+                bail!(
+                    "xcrun simctl delete unavailable failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+            }
+            Ok(())
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -285,6 +533,7 @@ struct CleanOutcome {
     trash: bool,
     selected_count: usize,
     succeeded_count: usize,
+    skipped_count: usize,
     failed: Vec<CleanFailure>,
     estimated_reclaimable_bytes: u64,
     clone_synergy_bytes: u64,
@@ -299,37 +548,77 @@ struct CleanFailure {
     error: String,
 }
 
+fn prompt_confirm(prompt: &str) -> Result<bool> {
+    print!("{prompt} [y/N]: ");
+    io::stdout().flush()?;
+    let mut input = String::new();
+    io::stdin().read_line(&mut input)?;
+    let trimmed = input.trim().to_ascii_lowercase();
+    Ok(trimmed == "y" || trimmed == "yes")
+}
+
 pub fn cmd_clean(cfg: &Config, args: CleanArgs) -> Result<()> {
     let min_age_str = args.min_age.as_deref().unwrap_or(&cfg.min_age);
     let min_age = parse_duration_spec(min_age_str)?;
+    let is_tty = io::stdin().is_terminal() && io::stdout().is_terminal();
+
+    // Launch full-screen TUI when interactive (TTY without --apply / --dry-run / --json)
+    let launch_tui = args.interactive || (!args.apply && !args.dry_run && is_tty && !args.json);
+    if launch_tui {
+        if !is_tty {
+            bail!("--interactive requires an interactive terminal (TTY)");
+        }
+        let categories = if !args.category.is_empty() {
+            args.category
+        } else {
+            Category::ALL.to_vec()
+        };
+        let opts = ScanOptions {
+            categories,
+            min_age,
+            ignore_age: args.force,
+            extra_roots: args.root,
+            show_progress: false,
+        };
+        return crate::tui::run_tui(cfg.clone(), opts, args.trash);
+    }
+
+    // Safety guard for non-interactive `--apply`: require explicit `--category` or `--all`
+    // so a bare `taroclean clean --apply` never blindly deletes multiple categories.
+    if args.apply && args.category.is_empty() && !args.all {
+        bail!(
+            "refusing `clean --apply` without explicit scope: specify `-c updates,builds,...` or `--all`, or run `taroclean` to choose items interactively in the TUI"
+        );
+    }
+
     let categories = resolve_categories(&args.category, args.all);
-    let is_tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
-    let show_progress = !args.json && std::io::stderr().is_terminal();
+    let show_progress = !args.json && io::stderr().is_terminal();
 
     let report = run_scan(
         cfg,
         &ScanOptions {
             categories,
             min_age,
-            force: args.force,
+            ignore_age: args.force,
             extra_roots: args.root,
             show_progress,
         },
     );
 
-    let cleanable: Vec<&Candidate> = report
+    let selected: Vec<Candidate> = report
         .candidates
-        .iter()
+        .into_iter()
         .filter(|c| c.is_cleanable())
         .collect();
 
-    if cleanable.is_empty() {
+    if selected.is_empty() {
         if args.json {
             let out = CleanOutcome {
                 dry_run: args.dry_run || !args.apply,
                 trash: args.trash,
                 selected_count: 0,
                 succeeded_count: 0,
+                skipped_count: 0,
                 failed: Vec::new(),
                 estimated_reclaimable_bytes: 0,
                 clone_synergy_bytes: 0,
@@ -340,51 +629,15 @@ pub fn cmd_clean(cfg: &Config, args: CleanArgs) -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&out)?);
         } else {
             println!(
-                "Nothing eligible to clean (pass `--force` or `--min-age 0` if items are protected by age)."
+                "Nothing eligible to clean (pass `--min-age 0` if items are only protected by age)."
             );
         }
         return Ok(());
     }
 
-    let interactive_mode =
-        args.interactive || (!args.apply && !args.dry_run && is_tty && !args.json);
+    let (combined, _, synergy) = combine_candidates(selected.iter());
 
-    let selected: Vec<&Candidate> = if interactive_mode {
-        if !is_tty {
-            bail!("--interactive requires an interactive terminal (TTY)");
-        }
-        let labels: Vec<String> = cleanable
-            .iter()
-            .map(|c| {
-                let sz = if c.path.is_some() {
-                    format!("{:>10}", format_bytes(c.stats.reclaimable_bytes))
-                } else {
-                    format!("{:>10}", "action")
-                };
-                format!("[{}] {}  {}", c.category.label(), sz, c.label)
-            })
-            .collect();
-        let defaults: Vec<bool> = cleanable.iter().map(|c| !c.category.is_opt_in()).collect();
-
-        let chosen_indices = MultiSelect::new()
-            .with_prompt("Select items to clean (Space to toggle, Enter to continue)")
-            .items(&labels)
-            .defaults(&defaults)
-            .interact()?;
-
-        if chosen_indices.is_empty() {
-            println!("No items selected. Aborted.");
-            return Ok(());
-        }
-        chosen_indices.into_iter().map(|i| cleanable[i]).collect()
-    } else {
-        cleanable
-    };
-
-    let (combined, _, synergy) = combine_candidates(selected.iter().copied());
-
-    // Dry-run if explicitly requested, OR non-interactive without `--apply`.
-    let effective_dry_run = args.dry_run || (!args.apply && !interactive_mode);
+    let effective_dry_run = args.dry_run || !args.apply;
     if effective_dry_run {
         if args.json {
             let out = CleanOutcome {
@@ -392,6 +645,7 @@ pub fn cmd_clean(cfg: &Config, args: CleanArgs) -> Result<()> {
                 trash: args.trash,
                 selected_count: selected.len(),
                 succeeded_count: 0,
+                skipped_count: 0,
                 failed: Vec::new(),
                 estimated_reclaimable_bytes: combined.reclaimable_bytes,
                 clone_synergy_bytes: synergy,
@@ -434,7 +688,6 @@ pub fn cmd_clean(cfg: &Config, args: CleanArgs) -> Result<()> {
         return Ok(());
     }
 
-    // Confirm before actual deletion unless `--yes` was passed.
     if !args.yes {
         if !is_tty {
             bail!("refusing non-interactive deletion without --yes");
@@ -445,7 +698,7 @@ pub fn cmd_clean(cfg: &Config, args: CleanArgs) -> Result<()> {
             "permanently delete"
         };
         println!(
-            "\nReady to {} {} item(s): estimated {} reclaimed{}.",
+            "Ready to {} {} item(s): estimated {} reclaimed{}:",
             verb,
             selected.len(),
             format_bytes(combined.reclaimable_bytes)
@@ -456,11 +709,20 @@ pub fn cmd_clean(cfg: &Config, args: CleanArgs) -> Result<()> {
                 String::new()
             }
         );
-        let confirmed = Confirm::new()
-            .with_prompt(format!("Proceed to {verb}?"))
-            .default(false)
-            .interact()?;
-        if !confirmed {
+        for item in &selected {
+            println!(
+                "  [{:<9}] {:>10}  {}",
+                item.category.label(),
+                if item.path.is_some() {
+                    format_bytes(item.stats.reclaimable_bytes)
+                } else {
+                    "action".to_string()
+                },
+                item.label
+            );
+        }
+        println!();
+        if !prompt_confirm(&format!("Proceed to {verb}?"))? {
             println!("Aborted.");
             return Ok(());
         }
@@ -483,29 +745,25 @@ pub fn cmd_clean(cfg: &Config, args: CleanArgs) -> Result<()> {
         None
     };
 
-    let mut succeeded = 0usize;
-    let mut failed: Vec<CleanFailure> = Vec::new();
-
-    for item in &selected {
-        if let Some(bar) = &pb {
-            bar.set_message(item.label.clone());
-        }
-        let res = execute_action(&item.action, args.trash);
-        match res {
-            Ok(()) => succeeded += 1,
-            Err(err) => failed.push(CleanFailure {
-                label: item.label.clone(),
-                error: err.to_string(),
-            }),
-        }
-        if let Some(bar) = &pb {
-            bar.inc(1);
-        }
-    }
-
-    if let Some(bar) = pb {
+    let summary = if let Some(bar) = &pb {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let bar_clone = bar.clone();
+        let observer = std::thread::spawn(move || {
+            while let Ok(ev) = rx.recv() {
+                match ev {
+                    CleanProgressEvent::Starting { label } => bar_clone.set_message(label),
+                    CleanProgressEvent::ItemDone { .. } => bar_clone.inc(1),
+                    CleanProgressEvent::Finished { .. } => break,
+                }
+            }
+        });
+        let res = execute_clean_batch(&selected, args.trash, Some(&tx));
+        let _ = observer.join();
         bar.finish_and_clear();
-    }
+        res
+    } else {
+        execute_clean_batch(&selected, args.trash, None)
+    };
 
     let after = volume_space(&home).map(|v| v.available_bytes);
     let delta = match (before, after) {
@@ -517,8 +775,13 @@ pub fn cmd_clean(cfg: &Config, args: CleanArgs) -> Result<()> {
         dry_run: false,
         trash: args.trash,
         selected_count: selected.len(),
-        succeeded_count: succeeded,
-        failed,
+        succeeded_count: summary.succeeded,
+        skipped_count: summary.skipped,
+        failed: summary
+            .failed
+            .into_iter()
+            .map(|(label, error)| CleanFailure { label, error })
+            .collect(),
         estimated_reclaimable_bytes: combined.reclaimable_bytes,
         clone_synergy_bytes: synergy,
         disk_available_before: before,
@@ -532,10 +795,18 @@ pub fn cmd_clean(cfg: &Config, args: CleanArgs) -> Result<()> {
     }
 
     println!(
-        "{} Cleaned {}/{} item(s).",
-        "Done:".if_supports_color(Stream::Stdout, |t| t.style(Style::new().bold().green())),
+        "{} Cleaned {}/{} item(s){}.",
+        "✓ Done:".if_supports_color(Stream::Stdout, |t| t.style(Style::new().bold().green())),
         outcome.succeeded_count,
-        outcome.selected_count
+        outcome.selected_count,
+        if outcome.skipped_count > 0 {
+            format!(
+                " ({} safely skipped by TOCTOU guard)",
+                outcome.skipped_count
+            )
+        } else {
+            String::new()
+        }
     );
     println!(
         "  Estimated reclaimed: {}",
@@ -556,8 +827,9 @@ pub fn cmd_clean(cfg: &Config, args: CleanArgs) -> Result<()> {
     }
     if !outcome.failed.is_empty() {
         println!(
-            "\n{} {} item(s) failed:",
-            "Errors:".if_supports_color(Stream::Stdout, |t| t.style(Style::new().bold().red())),
+            "\n{} {} item(s) skipped/failed:",
+            "▲ Notices:"
+                .if_supports_color(Stream::Stdout, |t| t.style(Style::new().bold().yellow())),
             outcome.failed.len()
         );
         for f in &outcome.failed {
@@ -565,26 +837,6 @@ pub fn cmd_clean(cfg: &Config, args: CleanArgs) -> Result<()> {
         }
     }
     Ok(())
-}
-
-fn execute_action(action: &ActionKind, use_trash: bool) -> Result<()> {
-    match action {
-        ActionKind::RemovePath { path } => remove_path(path, use_trash),
-        ActionKind::RemoveLocalSnapshot { timestamp, .. } => delete_local_snapshot(timestamp),
-        ActionKind::PruneUnavailableSimulators { .. } => {
-            let out = Command::new("/usr/bin/xcrun")
-                .args(["simctl", "delete", "unavailable"])
-                .output()
-                .context("failed to run `xcrun simctl delete unavailable`")?;
-            if !out.status.success() {
-                bail!(
-                    "xcrun simctl delete unavailable failed: {}",
-                    String::from_utf8_lossy(&out.stderr).trim()
-                );
-            }
-            Ok(())
-        }
-    }
 }
 
 #[derive(Debug, Serialize)]
@@ -632,17 +884,32 @@ pub fn cmd_freed(args: FreedArgs) -> Result<()> {
     }
 
     if args.breakdown && per_path_raw.len() > 1 {
+        println!(
+            "{:>11}  {:>11}  {:>11}  {:>10}  PATH",
+            "RECLAIMABLE", "APPARENT", "SHARED", "FILES"
+        );
+        println!(
+            "{}",
+            "─"
+                .repeat(78)
+                .if_supports_color(Stream::Stdout, |t| t.dimmed())
+        );
         for (p, s) in &per_path_raw {
             println!(
-                "{:>10} apparent  {:>10} reclaimable  {:>10} shared  {:>9} files  {}",
-                format_bytes(s.apparent_bytes),
+                "{:>11}  {:>11}  {:>11}  {:>10}  {}",
                 format_bytes(s.reclaimable_bytes).if_supports_color(Stream::Stdout, |t| t.green()),
+                format_bytes(s.apparent_bytes),
                 format_bytes(s.shared_bytes),
                 format_count(s.file_count),
                 shorten_home(p)
             );
         }
-        println!("{}", "-".repeat(78));
+        println!(
+            "{}",
+            "─"
+                .repeat(78)
+                .if_supports_color(Stream::Stdout, |t| t.dimmed())
+        );
     }
 
     let first_label = per_path_raw
@@ -656,10 +923,10 @@ pub fn cmd_freed(args: FreedArgs) -> Result<()> {
     };
 
     println!(
-        "{:>10} apparent  {:>10} reclaimable  {:>10} shared  {:>9} files  (errors: {})  {}{}",
-        format_bytes(combined.apparent_bytes),
+        "{:>11} reclaimable  {:>11} apparent  {:>11} shared  {:>10} files  (errors: {})  {}{}",
         format_bytes(combined.reclaimable_bytes)
             .if_supports_color(Stream::Stdout, |t| t.style(Style::new().bold().green())),
+        format_bytes(combined.apparent_bytes),
         format_bytes(combined.shared_bytes).if_supports_color(Stream::Stdout, |t| t.yellow()),
         format_count(combined.file_count),
         combined.read_errors,
@@ -688,7 +955,7 @@ pub fn cmd_snapshots(cfg: &Config, action: Option<SnapshotAction>) -> Result<()>
             let items = crate::scanner::snapshots::discover_snapshot_items(cfg, &snaps);
             let backup_paths: Vec<(String, PathBuf, Option<String>)> = items
                 .into_iter()
-                .filter_map(|it| Some((it.label, it.path?, it.protection)))
+                .filter_map(|it| Some((it.label, it.path?, it.hard_protection)))
                 .collect();
 
             if json {
@@ -861,6 +1128,12 @@ pub fn cmd_top(args: TopArgs) -> Result<()> {
         "{:>11}  {:>11}  {:>11}  {:>9}  PATH",
         "RECLAIMABLE", "APPARENT", "SHARED", "FILES"
     );
+    println!(
+        "{}",
+        "─"
+            .repeat(78)
+            .if_supports_color(Stream::Stdout, |t| t.dimmed())
+    );
     for row in &rows {
         println!(
             "{:>11}  {:>11}  {:>11}  {:>9}  {}",
@@ -898,6 +1171,16 @@ pub fn cmd_config(cfg: &Config, action: Option<ConfigAction>) -> Result<()> {
         ConfigAction::Init { force } => {
             let path = Config::write_default(force)?;
             println!("Wrote default config to {}", path.display());
+            Ok(())
+        }
+        ConfigAction::Exclude { path } => {
+            let mut updated = cfg.clone();
+            let cfg_path = updated.add_exclude(&path)?;
+            println!(
+                "Pinned {} to exclude_paths in {}",
+                shorten_home(&crate::config::expand_tilde(&path)),
+                cfg_path.display()
+            );
             Ok(())
         }
     }

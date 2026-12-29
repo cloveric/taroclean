@@ -4,18 +4,19 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
-description = "Fast, APFS clone-aware disk cleanup CLI for TaroBird and macOS/Rust/Swift/Android/Node development"
+description = "Fast, APFS clone-aware disk cleanup CLI & TUI for TaroBird and macOS/Rust/Swift/Android/Node development"
 repository = "https://github.com/cloveric/taroclean"
-keywords = ["cli", "disk", "cleanup", "apfs", "macos"]
+keywords = ["cli", "tui", "disk", "cleanup", "apfs"]
 categories = ["command-line-utilities", "development-tools", "filesystem"]
 
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive", "wrap_help"] }
-dialoguer = "0.11"
+crossterm = "0.28"
 indicatif = "0.17"
 libc = "0.2"
 owo-colors = { version = "4", features = ["supports-colors"] }
+ratatui = "0.29"
 rayon = "1"
 rustc-hash = "2"
 serde = { version = "1", features = ["derive"] }

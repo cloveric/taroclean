@@ -60,7 +60,7 @@ impl Default for Config {
                 home.join("Library/Application Support/com.tarocub.client/host"),
             ),
             exclude_paths: Vec::new(),
-            min_age: "6h".to_string(),
+            min_age: "24h".to_string(),
             keep_backups: 2,
             keep_releases: 1,
             max_depth: 5,
@@ -124,8 +124,8 @@ tarobird_host_root = "~/Library/Application Support/com.tarocub.client/host"
 # Paths that taroclean will never delete or trash
 exclude_paths = []
 
-# Protect items modified more recently than this duration (e.g. "6h", "24h", "0")
-min_age = "6h"
+# Protect items modified more recently than this duration (e.g. "24h", "6h", "7d", "0")
+min_age = "24h"
 
 # Retain newest N TaroBird host SQLite auto-backups and release staging folders
 keep_backups = 2
@@ -151,9 +151,27 @@ max_depth = 5
     }
 
     pub fn is_excluded(&self, path: &Path) -> bool {
-        self.exclude_paths
-            .iter()
-            .any(|ex| path == ex || path.starts_with(ex))
+        let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        self.exclude_paths.iter().any(|ex| {
+            let ex_canon = std::fs::canonicalize(ex).unwrap_or_else(|_| ex.clone());
+            path == ex || path.starts_with(ex) || canon == ex_canon || canon.starts_with(&ex_canon)
+        })
+    }
+
+    /// Permanently add a path to `exclude_paths` and persist `~/.config/taroclean/config.toml`.
+    pub fn add_exclude(&mut self, path: &Path) -> Result<PathBuf> {
+        let expanded = expand_tilde(path);
+        let canon = std::fs::canonicalize(&expanded).unwrap_or(expanded);
+        if !self.is_excluded(&canon) {
+            self.exclude_paths.push(canon);
+        }
+        let cfg_path = Self::config_path();
+        if let Some(parent) = cfg_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let serialized = toml::to_string_pretty(self)?;
+        std::fs::write(&cfg_path, serialized)?;
+        Ok(cfg_path)
     }
 }
 

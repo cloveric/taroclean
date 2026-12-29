@@ -6,8 +6,10 @@ use std::path::PathBuf;
 #[command(
     name = "taroclean",
     version,
-    about = "Fast, APFS clone-aware disk cleanup CLI for TaroBird and macOS/Rust/Swift/Android/Node development",
+    about = "Fast, APFS clone-aware disk cleanup CLI & TUI for TaroBird and macOS/Rust/Swift/Android/Node development",
     long_about = "taroclean scans and safely reclaims disk space accumulated during TaroBird and multi-toolchain development.\n\n\
+        Running `taroclean` in an interactive terminal launches the full-screen TUI dashboard.\n\
+        Use `taroclean scan` for fast scriptable/pipeable CLI tables, or `taroclean clean --apply` for direct cleanup.\n\n\
         On macOS APFS, `du` over-reports Copy-on-Write clones. taroclean queries native APFS extended attributes \
         (`ATTR_CMNEXT_PRIVATESIZE`, `ATTR_CMNEXT_CLONEID`, `ATTR_CMNEXT_CLONE_REFCNT`) to show exact bytes freed \
         both individually and when deleting clone siblings together."
@@ -19,6 +21,9 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Commands {
+    /// Launch full-screen interactive TUI dashboard (default when run in a terminal)
+    Ui(UiArgs),
+
     /// Scan TaroBird & developer caches, build targets, and snapshots (read-only)
     Scan(ScanArgs),
 
@@ -38,6 +43,29 @@ pub enum Commands {
     Config(ConfigArgs),
 }
 
+#[derive(Debug, Args, Default)]
+pub struct UiArgs {
+    /// Categories to load into TUI (defaults to all categories, with opt-in items unchecked)
+    #[arg(short, long, value_delimiter = ',')]
+    pub category: Vec<Category>,
+
+    /// Minimum age before an item is eligible (e.g. 6h, 24h, 7d, 0). Overrides config.
+    #[arg(long)]
+    pub min_age: Option<String>,
+
+    /// Bypass min-age guard (hard safety locks like OWNER-HOLD, active processes, and unpushed git remain enforced)
+    #[arg(long)]
+    pub force: bool,
+
+    /// Extra development roots to scan (repeatable)
+    #[arg(long)]
+    pub root: Vec<PathBuf>,
+
+    /// Start in macOS Trash mode instead of permanent delete
+    #[arg(long)]
+    pub trash: bool,
+}
+
 #[derive(Debug, Args)]
 pub struct ScanArgs {
     /// Categories to scan (comma-separated or repeated). Defaults to safe categories (updates,builds,xcode,snapshots,caches).
@@ -52,7 +80,7 @@ pub struct ScanArgs {
     #[arg(long)]
     pub min_age: Option<String>,
 
-    /// Ignore age, active-process, and owner-hold guards when marking items cleanable
+    /// Bypass min-age guard (hard safety locks like OWNER-HOLD, active processes, and unpushed git remain enforced)
     #[arg(long)]
     pub force: bool,
 
@@ -97,7 +125,7 @@ pub struct CleanArgs {
     #[arg(long)]
     pub min_age: Option<String>,
 
-    /// Bypass age and active-process protection (still respects system/symlink/git-dirty safety)
+    /// Bypass min-age guard (hard safety locks like OWNER-HOLD, active processes, and unpushed git remain enforced)
     #[arg(long)]
     pub force: bool,
 
@@ -121,7 +149,7 @@ pub struct CleanArgs {
     #[arg(short = 'y', long)]
     pub yes: bool,
 
-    /// Interactive multi-select picker in terminal
+    /// Launch interactive TUI selector
     #[arg(short, long)]
     pub interactive: bool,
 
@@ -215,5 +243,10 @@ pub enum ConfigAction {
         /// Overwrite existing config file
         #[arg(long)]
         force: bool,
+    },
+    /// Permanently add a path (e.g. an active worktree or cache) to exclude_paths
+    Exclude {
+        /// Path to protect permanently
+        path: PathBuf,
     },
 }

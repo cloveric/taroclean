@@ -4,23 +4,26 @@ pub mod snapshots;
 pub mod tarobird;
 pub mod xcode;
 
-use crate::apfs::{SpaceAccumulator, SpaceStats, scan_path_parallel};
+use crate::apfs::{SpaceAccumulator, SpaceStats, path_identity, scan_path_parallel};
 use crate::config::Config;
-use crate::safety::{ActivitySnapshot, has_owner_hold, newest_age};
+use crate::safety::{
+    ActivitySnapshot, find_owning_git_repo, has_owner_hold, has_pending_activation,
+    is_active_linked_worktree, is_git_repo_dirty,
+};
 use clap::ValueEnum;
 use indicatif::{ProgressBar, ProgressStyle};
 use rayon::prelude::*;
 use serde::Serialize;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, ValueEnum, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Category {
     /// TaroBird update sandboxes, release staging, and maintenance caches
     Updates,
-    /// Rust target/, Swift .build/, Android Gradle build caches
+    /// Rust target/, Swift .build/, Android Gradle build caches, custom Xcode DerivedData
     Builds,
     /// Xcode DerivedData, CoreSimulator caches, and unavailable simulators
     Xcode,
@@ -30,7 +33,7 @@ pub enum Category {
     Caches,
     /// Stale node_modules directories (opt-in)
     Node,
-    /// Stale *.noindex scratch sandboxes (opt-in, git-dirty protected)
+    /// Stale *.noindex scratch sandboxes (opt-in, nested git-safe)
     Scratch,
 }
 
@@ -65,10 +68,22 @@ impl Category {
         }
     }
 
+    pub fn short_title(self) -> &'static str {
+        match self {
+            Category::Updates => "Updates",
+            Category::Builds => "Builds",
+            Category::Xcode => "Xcode",
+            Category::Snapshots => "Snapshots",
+            Category::Caches => "Caches",
+            Category::Node => "Node",
+            Category::Scratch => "Scratch",
+        }
+    }
+
     pub fn description(self) -> &'static str {
         match self {
             Category::Updates => "TaroBird updates & release staging",
-            Category::Builds => "Rust / Swift / Android build artifacts",
+            Category::Builds => "Rust / Swift / Android / Xcode builds",
             Category::Xcode => "Xcode DerivedData & CoreSimulator",
             Category::Snapshots => "APFS local snapshots & SQLite backups",
             Category::Caches => "Toolchain & app caches",
@@ -96,8 +111,11 @@ pub struct DiscoveredItem {
     pub label: String,
     pub action: ActionKind,
     pub path: Option<PathBuf>,
-    pub protection: Option<String>,
+    /// Hard safety lock that cannot be bypassed by `--force` / `--min-age 0`.
+    pub hard_protection: Option<String>,
     pub skip_min_age: bool,
+    pub default_selected: bool,
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -110,6 +128,11 @@ pub struct Candidate {
     pub stats: SpaceStats,
     pub age_secs: Option<u64>,
     pub protected_reason: Option<String>,
+    pub hard_protected: bool,
+    pub default_selected: bool,
+    pub note: Option<String>,
+    #[serde(skip)]
+    pub identity: Option<(u64, u64)>,
     #[serde(skip)]
     pub accumulator: SpaceAccumulator,
 }
@@ -124,7 +147,9 @@ impl Candidate {
 pub struct ScanOptions {
     pub categories: Vec<Category>,
     pub min_age: Duration,
-    pub force: bool,
+    /// Bypass soft age (`min_age`) protection. Hard locks (OWNER-HOLD, active process,
+    /// dirty/unpushed git, manual backups, kept latest releases) remain strictly enforced.
+    pub ignore_age: bool,
     pub extra_roots: Vec<PathBuf>,
     pub show_progress: bool,
 }
@@ -162,10 +187,11 @@ pub fn run_scan(cfg: &Config, opts: &ScanOptions) -> ScanReport {
             &effective_cfg,
             cats.contains(&Category::Builds),
             cats.contains(&Category::Node),
+            &activity,
         ));
     }
     if cats.contains(&Category::Xcode) {
-        discovered.extend(xcode::discover_xcode(&effective_cfg));
+        discovered.extend(xcode::discover_xcode(&effective_cfg, &activity));
     }
     if cats.contains(&Category::Snapshots) {
         discovered.extend(snapshots::discover_snapshot_items(
@@ -174,13 +200,12 @@ pub fn run_scan(cfg: &Config, opts: &ScanOptions) -> ScanReport {
         ));
     }
     if cats.contains(&Category::Caches) {
-        discovered.extend(caches::discover_caches(&effective_cfg));
+        discovered.extend(caches::discover_caches(&effective_cfg, &activity));
     }
     if cats.contains(&Category::Scratch) {
         discovered.extend(tarobird::discover_scratch(&effective_cfg));
     }
 
-    // Remove excluded paths and deduplicate overlapping paths (preferring more specific / non-scratch targets).
     let discovered = deduplicate_discovered(discovered, &effective_cfg);
 
     let pb = if opts.show_progress && !discovered.is_empty() {
@@ -197,41 +222,78 @@ pub fn run_scan(cfg: &Config, opts: &ScanOptions) -> ScanReport {
         None
     };
 
+    let now = SystemTime::now();
+
     let mut candidates: Vec<Candidate> = discovered
         .into_par_iter()
         .map(|item| {
             if let Some(bar) = &pb {
                 bar.set_message(item.label.clone());
             }
-            let (acc, age) = match &item.path {
-                Some(p) => {
-                    let a = scan_path_parallel(p);
-                    let age = newest_age(p);
-                    (a, age)
-                }
+            let (acc, identity) = match &item.path {
+                Some(p) => (scan_path_parallel(p), path_identity(p)),
                 None => (SpaceAccumulator::new(), None),
             };
             let stats = acc.finalize();
 
-            let mut protected_reason = item.protection;
+            // Exact recursive age computed from the newest file/dir mtime across the ENTIRE tree!
+            let age = acc
+                .newest_mtime()
+                .map(|t| now.duration_since(t).unwrap_or(Duration::ZERO));
+
+            // Hard safety protections are NEVER bypassed by `--force` / `--min-age 0`.
+            let mut hard_protected = item.hard_protection.is_some();
+            let mut protected_reason = item.hard_protection;
+
             if protected_reason.is_none()
-                && !opts.force
                 && let Some(p) = &item.path
             {
                 if has_owner_hold(p) {
                     protected_reason = Some("OWNER-HOLD.json".to_string());
-                } else if activity.references_path(p) {
-                    protected_reason = Some("in use by active process".to_string());
-                } else if !item.skip_min_age
-                    && !opts.min_age.is_zero()
-                    && let Some(a) = age
-                    && a < opts.min_age
-                {
-                    protected_reason = Some(format!(
-                        "modified {} ago (< {})",
-                        crate::format::format_age(a),
-                        crate::format::format_age(opts.min_age)
-                    ));
+                    hard_protected = true;
+                } else if has_pending_activation(p) {
+                    protected_reason = Some("activation not yet complete".to_string());
+                    hard_protected = true;
+                } else if let Some(usage) = activity.active_usage_reason(p) {
+                    protected_reason = Some(usage);
+                    hard_protected = true;
+                }
+            }
+
+            // Soft protection 1: recent modification (< min_age), bypassable with `--force` / `--min-age 0`
+            // or per-item unlock in TUI.
+            if protected_reason.is_none()
+                && !opts.ignore_age
+                && !item.skip_min_age
+                && !opts.min_age.is_zero()
+                && let Some(a) = age
+                && a < opts.min_age
+            {
+                protected_reason = Some(format!(
+                    "modified {} ago (< {})",
+                    crate::format::format_age(a),
+                    crate::format::format_age(opts.min_age)
+                ));
+            }
+
+            // Soft protection 2: build/node artifact belonging to an in-progress Git worktree or
+            // dirty Git repo (uncommitted tracked edits). Protects active worktrees from losing
+            // warm incremental caches unless explicitly unlocked (`u` in TUI or `--force`).
+            if protected_reason.is_none()
+                && !opts.ignore_age
+                && matches!(item.category, Category::Builds | Category::Node)
+                && let Some(p) = &item.path
+                && let Some(repo) = find_owning_git_repo(p)
+            {
+                if is_git_repo_dirty(&repo) {
+                    let kind = if is_active_linked_worktree(&repo) {
+                        "in-progress worktree (uncommitted changes)"
+                    } else {
+                        "in-progress repo (uncommitted changes)"
+                    };
+                    protected_reason = Some(kind.to_string());
+                } else if is_active_linked_worktree(&repo) {
+                    protected_reason = Some("active linked git worktree".to_string());
                 }
             }
 
@@ -239,6 +301,7 @@ pub fn run_scan(cfg: &Config, opts: &ScanOptions) -> ScanReport {
                 bar.inc(1);
             }
 
+            let cleanable = protected_reason.is_none();
             Candidate {
                 id: 0,
                 category: item.category,
@@ -248,6 +311,10 @@ pub fn run_scan(cfg: &Config, opts: &ScanOptions) -> ScanReport {
                 stats,
                 age_secs: age.map(|d| d.as_secs()),
                 protected_reason,
+                hard_protected,
+                default_selected: cleanable && item.default_selected,
+                note: item.note,
+                identity,
                 accumulator: acc,
             }
         })
@@ -323,14 +390,13 @@ fn deduplicate_discovered(items: Vec<DiscoveredItem>, cfg: &Config) -> Vec<Disco
         path_items.push((canon, item));
     }
 
-    // Exact path deduplication: keep earlier / higher-priority category (Updates > Builds > Xcode > Snapshots > Caches > Node > Scratch).
+    // Exact path deduplication: keep earlier / higher-priority category.
     path_items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.category.cmp(&b.1.category)));
     path_items.dedup_by(|a, b| a.0 == b.0);
 
-    // Avoid parent/child overlap:
-    // - If a Scratch dir contains specific Builds/Node children, drop the inner children ONLY if scratch is cleanable;
-    //   better & safer: drop the broader Scratch ancestor if inner Builds targets were already discovered!
-    let build_paths: Vec<PathBuf> = path_items
+    // If a Scratch ancestor contains specific non-Scratch build/node targets, drop the
+    // broader Scratch ancestor so only the targeted inner build caches are offered.
+    let non_scratch_paths: Vec<PathBuf> = path_items
         .iter()
         .filter(|(_, it)| it.category != Category::Scratch)
         .map(|(c, _)| c.clone())
@@ -338,12 +404,12 @@ fn deduplicate_discovered(items: Vec<DiscoveredItem>, cfg: &Config) -> Vec<Disco
 
     path_items.retain(|(canon, it)| {
         !(it.category == Category::Scratch
-            && build_paths
+            && non_scratch_paths
                 .iter()
                 .any(|bp| bp != canon && bp.starts_with(canon)))
     });
 
-    // Finally drop any child path whose ancestor is still present in path_items.
+    // Drop any child path whose ancestor is still present in path_items.
     path_items.sort_by_key(|(c, _)| c.components().count());
     let mut kept_canon: Vec<PathBuf> = Vec::new();
     let mut kept: Vec<DiscoveredItem> = Vec::new();

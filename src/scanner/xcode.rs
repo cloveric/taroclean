@@ -1,13 +1,15 @@
 use crate::config::{Config, home_dir};
+use crate::safety::ActivitySnapshot;
 use crate::scanner::{ActionKind, Category, DiscoveredItem};
 use serde_json::Value;
 use std::fs;
 use std::process::Command;
 
 /// Discover Xcode DerivedData, CoreSimulator caches, and unavailable simulator devices.
-pub fn discover_xcode(_cfg: &Config) -> Vec<DiscoveredItem> {
+pub fn discover_xcode(_cfg: &Config, activity: &ActivitySnapshot) -> Vec<DiscoveredItem> {
     let mut items = Vec::new();
     let home = home_dir();
+    let xcode_busy = activity.has_any_builder(&["xcodebuild"]);
 
     // 1. ~/Library/Developer/Xcode/DerivedData/*
     let derived = home.join("Library/Developer/Xcode/DerivedData");
@@ -26,8 +28,14 @@ pub fn discover_xcode(_cfg: &Config) -> Vec<DiscoveredItem> {
                     label: format!("Xcode DerivedData: {name}"),
                     action: ActionKind::RemovePath { path: p.clone() },
                     path: Some(p),
-                    protection: None,
+                    hard_protection: if xcode_busy {
+                        Some("active xcodebuild running".to_string())
+                    } else {
+                        None
+                    },
                     skip_min_age: false,
+                    default_selected: true,
+                    note: None,
                 });
             }
         }
@@ -49,13 +57,19 @@ pub fn discover_xcode(_cfg: &Config) -> Vec<DiscoveredItem> {
                 label: format!("CoreSimulator cache: {name}"),
                 action: ActionKind::RemovePath { path: p.clone() },
                 path: Some(p),
-                protection: None,
+                hard_protection: if xcode_busy {
+                    Some("active xcodebuild running".to_string())
+                } else {
+                    None
+                },
                 skip_min_age: false,
+                default_selected: true,
+                note: None,
             });
         }
     }
 
-    // 3. ~/Library/Developer/Xcode/iOS DeviceSupport/* (safe to re-extract from device)
+    // 3. ~/Library/Developer/Xcode/*DeviceSupport/* (safe to re-extract from device)
     for support_dir in [
         "Library/Developer/Xcode/iOS DeviceSupport",
         "Library/Developer/Xcode/watchOS DeviceSupport",
@@ -76,8 +90,10 @@ pub fn discover_xcode(_cfg: &Config) -> Vec<DiscoveredItem> {
                     label: format!("Xcode DeviceSupport: {name}"),
                     action: ActionKind::RemovePath { path: p.clone() },
                     path: Some(p),
-                    protection: None,
+                    hard_protection: None,
                     skip_min_age: false,
+                    default_selected: false,
+                    note: Some("re-extracted when device reconnects".to_string()),
                 });
             }
         }
@@ -96,8 +112,10 @@ pub fn discover_xcode(_cfg: &Config) -> Vec<DiscoveredItem> {
                 ),
                 action: ActionKind::PruneUnavailableSimulators { count: unavail },
                 path: None,
-                protection: None,
+                hard_protection: None,
                 skip_min_age: true,
+                default_selected: true,
+                note: Some("runs `xcrun simctl delete unavailable`".to_string()),
             });
         }
     }

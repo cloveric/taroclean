@@ -1,6 +1,6 @@
 use crate::config::Config;
 use crate::format::shorten_home;
-use crate::safety::{is_git_dirty, is_lockfile_held};
+use crate::safety::{inspect_git_safety, is_lockfile_held};
 use crate::scanner::{ActionKind, Category, DiscoveredItem};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -33,12 +33,14 @@ pub fn discover_updates_and_releases(cfg: &Config) -> Vec<DiscoveredItem> {
                     label: format!("TaroBird update sandbox: {name}"),
                     action: ActionKind::RemovePath { path: p.clone() },
                     path: Some(p),
-                    protection: if lock_held {
+                    hard_protection: if lock_held {
                         Some("update .maintenance.lock active".to_string())
                     } else {
                         None
                     },
                     skip_min_age: false,
+                    default_selected: true,
+                    note: None,
                 });
             }
         }
@@ -69,16 +71,17 @@ pub fn discover_updates_and_releases(cfg: &Config) -> Vec<DiscoveredItem> {
                     label: format!("TaroBird release staging: {name}"),
                     action: ActionKind::RemovePath { path: p.clone() },
                     path: Some(p),
-                    protection: None,
+                    hard_protection: None,
                     skip_min_age: false,
+                    default_selected: true,
+                    note: None,
                 });
             }
         }
 
-        // Keep newest `cfg.keep_releases` distribution-* directories.
         distributions.sort_by_key(|a| std::cmp::Reverse(a.0));
         for (idx, (_mtime, p, name)) in distributions.into_iter().enumerate() {
-            let protection = if idx < cfg.keep_releases {
+            let hard_protection = if idx < cfg.keep_releases {
                 Some(format!("kept latest {} release", cfg.keep_releases))
             } else {
                 None
@@ -88,8 +91,10 @@ pub fn discover_updates_and_releases(cfg: &Config) -> Vec<DiscoveredItem> {
                 label: format!("TaroBird release dist: {name}"),
                 action: ActionKind::RemovePath { path: p.clone() },
                 path: Some(p),
-                protection,
+                hard_protection,
                 skip_min_age: false,
+                default_selected: true,
+                note: None,
             });
         }
     }
@@ -116,8 +121,10 @@ pub fn discover_updates_and_releases(cfg: &Config) -> Vec<DiscoveredItem> {
                 label: format!("TaroBird maintenance cache: {name}"),
                 action: ActionKind::RemovePath { path: p.clone() },
                 path: Some(p),
-                protection: None,
+                hard_protection: None,
                 skip_min_age: false,
+                default_selected: true,
+                note: None,
             });
         }
     }
@@ -126,7 +133,8 @@ pub fn discover_updates_and_releases(cfg: &Config) -> Vec<DiscoveredItem> {
 }
 
 /// Discover stale `*.noindex` scratch sandboxes under `scratch_roots` and TaroBird bot workspaces.
-/// Never removes dirty git repositories; those are flagged as protected.
+/// Recursively checks root AND nested Git repositories for uncommitted changes, unpushed commits,
+/// and stashes so local work is never accidentally deleted.
 pub fn discover_scratch(cfg: &Config) -> Vec<DiscoveredItem> {
     let mut items = Vec::new();
 
@@ -137,7 +145,6 @@ pub fn discover_scratch(cfg: &Config) -> Vec<DiscoveredItem> {
         scan_noindex_children(root, "Scratch sandbox", &mut items);
     }
 
-    // Also inspect *.noindex scratch dirs inside TaroBird bot workspaces.
     for ws in bot_workspaces(cfg) {
         scan_noindex_children(&ws, "Bot workspace scratch", &mut items);
     }
@@ -155,7 +162,6 @@ fn scan_noindex_children(root: &Path, prefix: &str, out: &mut Vec<DiscoveredItem
         if !name.ends_with(".noindex") {
             continue;
         }
-        // `*-target.noindex` is handled by `builds` category with higher specificity.
         if name.ends_with("-target.noindex") || name == "target.noindex" {
             continue;
         }
@@ -165,18 +171,28 @@ fn scan_noindex_children(root: &Path, prefix: &str, out: &mut Vec<DiscoveredItem
         if meta.file_type().is_symlink() || !meta.is_dir() {
             continue;
         }
-        let protection = if is_git_dirty(&p) {
-            Some("git repo with uncommitted changes".to_string())
+
+        let git_report = inspect_git_safety(&p);
+        let hard_protection = git_report.protection_reason();
+        let note = if hard_protection.is_none() && git_report.repo_count > 0 {
+            Some(format!(
+                "contains {} clean git repo(s) (0 unpushed commits)",
+                git_report.repo_count
+            ))
         } else {
             None
         };
+
         out.push(DiscoveredItem {
             category: Category::Scratch,
             label: format!("{prefix}: {}", shorten_home(&p)),
             action: ActionKind::RemovePath { path: p.clone() },
             path: Some(p),
-            protection,
+            hard_protection,
             skip_min_age: false,
+            // Opt-in category: never pre-selected in interactive TUI.
+            default_selected: false,
+            note,
         });
     }
 }

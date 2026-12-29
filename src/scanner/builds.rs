@@ -1,5 +1,6 @@
 use crate::config::Config;
 use crate::format::shorten_home;
+use crate::safety::ActivitySnapshot;
 use crate::scanner::tarobird::bot_workspaces;
 use crate::scanner::{ActionKind, Category, DiscoveredItem};
 use std::fs;
@@ -17,11 +18,25 @@ const SKIP_DESCENT: &[&str] = &[
     "Pods",
 ];
 
-/// Discover Rust `target/`, Swift `.build/`, Android Gradle `build`/`.gradle`, and `node_modules/`.
+const GRADLE_OUTPUT_MARKERS: &[&str] = &[
+    "intermediates",
+    "outputs",
+    "generated",
+    "tmp",
+    "classes",
+    "kotlin",
+    "libs",
+    "reports",
+    ".transforms",
+];
+
+/// Discover Rust `target/`, Swift `.build/`, Android Gradle `build`/`.gradle`,
+/// custom Xcode `-derivedDataPath`, and `node_modules/`.
 pub fn discover_builds(
     cfg: &Config,
     include_builds: bool,
     include_node: bool,
+    activity: &ActivitySnapshot,
 ) -> Vec<DiscoveredItem> {
     let mut roots: Vec<PathBuf> = cfg.dev_roots.clone();
     for ws in bot_workspaces(cfg) {
@@ -39,6 +54,7 @@ pub fn discover_builds(
                 cfg.max_depth,
                 include_builds,
                 include_node,
+                activity,
                 &mut out,
             );
         }
@@ -52,6 +68,7 @@ fn walk_dir(
     max_depth: usize,
     include_builds: bool,
     include_node: bool,
+    activity: &ActivitySnapshot,
     out: &mut Vec<DiscoveredItem>,
 ) {
     if depth > max_depth {
@@ -85,8 +102,10 @@ fn walk_dir(
                     label: format!("Rust target: {}", shorten_home(&p)),
                     action: ActionKind::RemovePath { path: p.clone() },
                     path: Some(p),
-                    protection: None,
+                    hard_protection: None,
                     skip_min_age: false,
+                    default_selected: true,
+                    note: None,
                 });
             }
             continue;
@@ -100,8 +119,10 @@ fn walk_dir(
                     label: format!("Swift .build: {}", shorten_home(&p)),
                     action: ActionKind::RemovePath { path: p.clone() },
                     path: Some(p),
-                    protection: None,
+                    hard_protection: None,
                     skip_min_age: false,
+                    default_selected: true,
+                    note: None,
                 });
             }
             continue;
@@ -110,28 +131,42 @@ fn walk_dir(
         // 3. Android / Gradle `.gradle` inside a project (verified by gradle marker)
         if name == ".gradle" && is_gradle_dir(dir) {
             if include_builds {
+                let hard_protection = if activity.has_any_builder(&["gradle", "gradlew"]) {
+                    Some("active gradle build running".to_string())
+                } else {
+                    None
+                };
                 out.push(DiscoveredItem {
                     category: Category::Builds,
                     label: format!("Gradle cache: {}", shorten_home(&p)),
                     action: ActionKind::RemovePath { path: p.clone() },
                     path: Some(p),
-                    protection: None,
+                    hard_protection,
                     skip_min_age: false,
+                    default_selected: true,
+                    note: None,
                 });
             }
             continue;
         }
 
-        // 4. Android / Gradle `build` directory (verified by sibling build.gradle / build.gradle.kts)
-        if name == "build" && is_gradle_dir(dir) {
+        // 4. Android / Gradle `build` directory (verified by BOTH sibling gradle config AND Gradle output markers)
+        if name == "build" && is_gradle_dir(dir) && is_verified_gradle_output(&p) {
             if include_builds {
+                let hard_protection = if activity.has_any_builder(&["gradle", "gradlew"]) {
+                    Some("active gradle build running".to_string())
+                } else {
+                    None
+                };
                 out.push(DiscoveredItem {
                     category: Category::Builds,
                     label: format!("Gradle build: {}", shorten_home(&p)),
                     action: ActionKind::RemovePath { path: p.clone() },
                     path: Some(p),
-                    protection: None,
+                    hard_protection,
                     skip_min_age: false,
+                    default_selected: true,
+                    note: None,
                 });
             }
             continue;
@@ -140,13 +175,20 @@ fn walk_dir(
         // 5. Custom Xcode `-derivedDataPath` directories (e.g. `dd-ios`, `DerivedData`)
         if is_xcode_derived_data_dir(&p) {
             if include_builds {
+                let hard_protection = if activity.has_any_builder(&["xcodebuild"]) {
+                    Some("active xcodebuild running".to_string())
+                } else {
+                    None
+                };
                 out.push(DiscoveredItem {
                     category: Category::Builds,
                     label: format!("Xcode DerivedData: {}", shorten_home(&p)),
                     action: ActionKind::RemovePath { path: p.clone() },
                     path: Some(p),
-                    protection: None,
+                    hard_protection,
                     skip_min_age: false,
+                    default_selected: true,
+                    note: None,
                 });
             }
             continue;
@@ -160,8 +202,10 @@ fn walk_dir(
                     label: format!("node_modules: {}", shorten_home(&p)),
                     action: ActionKind::RemovePath { path: p.clone() },
                     path: Some(p),
-                    protection: None,
+                    hard_protection: None,
                     skip_min_age: false,
+                    default_selected: false,
+                    note: Some("restore via npm/pnpm/bun install".to_string()),
                 });
             }
             // Never recurse inside node_modules.
@@ -178,19 +222,25 @@ fn walk_dir(
             continue;
         }
 
-        walk_dir(&p, depth + 1, max_depth, include_builds, include_node, out);
+        walk_dir(
+            &p,
+            depth + 1,
+            max_depth,
+            include_builds,
+            include_node,
+            activity,
+            out,
+        );
     }
 }
 
 fn is_cargo_target_dir(target_dir: &Path, parent: &Path) -> bool {
-    // Explicit Cargo markers inside the target dir itself (works for external CARGO_TARGET_DIR too!)
     if target_dir.join(".rustc_info.json").is_file()
         || target_dir.join("CACHEDIR.TAG").is_file()
         || target_dir.join(".cargo-lock").exists()
     {
         return true;
     }
-    // Sibling Cargo.toml with debug/ or release/ inside
     if parent.join("Cargo.toml").is_file()
         && (target_dir.join("debug").is_dir()
             || target_dir.join("release").is_dir()
@@ -206,6 +256,12 @@ fn is_gradle_dir(parent: &Path) -> bool {
         || parent.join("build.gradle.kts").is_file()
         || parent.join("settings.gradle").is_file()
         || parent.join("settings.gradle.kts").is_file()
+}
+
+fn is_verified_gradle_output(build_dir: &Path) -> bool {
+    GRADLE_OUTPUT_MARKERS
+        .iter()
+        .any(|marker| build_dir.join(marker).exists())
 }
 
 fn is_xcode_derived_data_dir(dir: &Path) -> bool {

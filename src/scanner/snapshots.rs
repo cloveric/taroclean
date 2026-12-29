@@ -21,7 +21,6 @@ pub fn list_local_snapshots() -> Vec<LocalSnapshot> {
     let mut results = Vec::new();
     let mut seen = std::collections::HashSet::new();
 
-    // 1. `tmutil listlocalsnapshots /`
     if let Ok(out) = Command::new("/usr/bin/tmutil")
         .args(["listlocalsnapshots", "/"])
         .output()
@@ -43,7 +42,6 @@ pub fn list_local_snapshots() -> Vec<LocalSnapshot> {
         }
     }
 
-    // 2. `diskutil apfs listSnapshots /System/Volumes/Data` (catches non-TM APFS snapshots too)
     if let Ok(out) = Command::new("/usr/sbin/diskutil")
         .args(["apfs", "listSnapshots", "/System/Volumes/Data"])
         .output()
@@ -76,7 +74,6 @@ pub fn list_local_snapshots() -> Vec<LocalSnapshot> {
 }
 
 pub fn parse_tmutil_snapshot_line(line: &str) -> Option<String> {
-    // e.g. `com.apple.TimeMachine.2026-12-28-235959.local`
     if let Some(rest) = line.strip_prefix("com.apple.TimeMachine.") {
         let ts = rest.strip_suffix(".local").unwrap_or(rest);
         if !ts.is_empty() {
@@ -134,7 +131,15 @@ pub fn thin_local_snapshots(_purge_bytes: u64, _urgency: u8) -> Result<String> {
     bail!("APFS local snapshot thinning is only supported on macOS");
 }
 
-/// Discover local APFS snapshots + old TaroBird host SQLite backups (`host/backups/*`).
+fn is_rotating_auto_backup(name: &str) -> bool {
+    name.starts_with("auto-") && name.ends_with(".sqlite")
+}
+
+/// Discover local APFS snapshots + TaroBird host SQLite backups (`host/backups/*`).
+///
+/// Only rotating `auto-*.sqlite` backups are eligible for rotation (retaining the newest
+/// `cfg.keep_backups`). Manually named backups (e.g. `before-host-restart-*`) are always
+/// hard-protected so user-created recovery points are never auto-deleted.
 pub fn discover_snapshot_items(
     cfg: &Config,
     local_snapshots: &[LocalSnapshot],
@@ -151,19 +156,22 @@ pub fn discover_snapshot_items(
                     volume: snap.volume.clone(),
                 },
                 path: None,
-                protection: None,
+                hard_protection: None,
                 skip_min_age: true,
+                default_selected: true,
+                note: Some("releases APFS blocks pinned by local snapshot".to_string()),
             });
         }
     }
 
-    // TaroBird host SQLite backups: keep newest `cfg.keep_backups` entries.
     if let Some(host_root) = &cfg.tarobird_host_root {
         let backups_dir = host_root.join("backups");
         if backups_dir.is_dir()
             && let Ok(rd) = fs::read_dir(&backups_dir)
         {
-            let mut entries: Vec<(SystemTime, PathBuf, String)> = Vec::new();
+            let mut auto_backups: Vec<(SystemTime, PathBuf, String)> = Vec::new();
+            let mut manual_backups: Vec<(PathBuf, String)> = Vec::new();
+
             for entry in rd.flatten() {
                 let p = entry.path();
                 let name = entry.file_name().to_string_lossy().to_string();
@@ -176,23 +184,43 @@ pub fn discover_snapshot_items(
                 if meta.file_type().is_symlink() {
                     continue;
                 }
-                let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-                entries.push((mtime, p, name));
+                if meta.is_file() && is_rotating_auto_backup(&name) {
+                    let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                    auto_backups.push((mtime, p, name));
+                } else {
+                    manual_backups.push((p, name));
+                }
             }
-            entries.sort_by_key(|a| std::cmp::Reverse(a.0));
-            for (idx, (_mtime, p, name)) in entries.into_iter().enumerate() {
-                let protection = if idx < cfg.keep_backups {
-                    Some(format!("kept latest {} backup", cfg.keep_backups))
+
+            auto_backups.sort_by_key(|a| std::cmp::Reverse(a.0));
+            for (idx, (_mtime, p, name)) in auto_backups.into_iter().enumerate() {
+                let hard_protection = if idx < cfg.keep_backups {
+                    Some(format!("kept latest {} auto-backup", cfg.keep_backups))
                 } else {
                     None
                 };
                 items.push(DiscoveredItem {
                     category: Category::Snapshots,
-                    label: format!("TaroBird host backup: {name}"),
+                    label: format!("TaroBird auto-backup: {name}"),
                     action: ActionKind::RemovePath { path: p.clone() },
                     path: Some(p),
-                    protection,
+                    hard_protection,
                     skip_min_age: true,
+                    default_selected: true,
+                    note: None,
+                });
+            }
+
+            for (p, name) in manual_backups {
+                items.push(DiscoveredItem {
+                    category: Category::Snapshots,
+                    label: format!("TaroBird manual backup: {name}"),
+                    action: ActionKind::RemovePath { path: p.clone() },
+                    path: Some(p),
+                    hard_protection: Some("manual backup (never auto-deleted)".to_string()),
+                    skip_min_age: true,
+                    default_selected: false,
+                    note: None,
                 });
             }
         }
@@ -212,5 +240,14 @@ mod tests {
             Some("2026-12-28-235959")
         );
         assert_eq!(parse_tmutil_snapshot_line("Snapshots for disk /:"), None);
+    }
+
+    #[test]
+    fn distinguishes_auto_vs_manual_backups() {
+        assert!(is_rotating_auto_backup("auto-2026-12-29.sqlite"));
+        assert!(!is_rotating_auto_backup(
+            "before-host-restart-20261020-092950"
+        ));
+        assert!(!is_rotating_auto_backup("manual.sqlite"));
     }
 }

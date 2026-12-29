@@ -5,6 +5,7 @@ use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 use walkdir::WalkDir;
 
 #[derive(Debug, Clone, Copy, Default, Serialize)]
@@ -21,6 +22,8 @@ pub struct SpaceStats {
     pub file_count: u64,
     /// Metadata/getattrlist read failures (e.g. permission denied or vanished file).
     pub read_errors: u64,
+    /// Newest modification timestamp (Unix seconds) observed across the entire walked tree.
+    pub newest_mtime_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -61,6 +64,7 @@ pub struct SpaceAccumulator {
     read_errors: u64,
     direct_reclaimable: u64,
     direct_shared: u64,
+    newest_mtime: Option<SystemTime>,
     hardlinks: FxHashMap<(u64, u64), HardlinkEntry>,
     clones: FxHashMap<(u64, u64), CloneEntry>,
 }
@@ -68,6 +72,18 @@ pub struct SpaceAccumulator {
 impl SpaceAccumulator {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn newest_mtime(&self) -> Option<SystemTime> {
+        self.newest_mtime
+    }
+
+    #[inline]
+    fn observe_mtime(&mut self, t: SystemTime) {
+        match self.newest_mtime {
+            Some(cur) if cur >= t => {}
+            _ => self.newest_mtime = Some(t),
+        }
     }
 
     #[inline]
@@ -114,6 +130,9 @@ impl SpaceAccumulator {
     }
 
     pub fn record_file(&mut self, path: &Path, meta: &std::fs::Metadata) {
+        if let Ok(t) = meta.modified() {
+            self.observe_mtime(t);
+        }
         self.file_count = self.file_count.saturating_add(1);
         let alloc = meta.blocks().saturating_mul(512);
         self.apparent_bytes = self.apparent_bytes.saturating_add(alloc);
@@ -132,7 +151,6 @@ impl SpaceAccumulator {
             ApfsQueryResult::Unsupported => (false, alloc, 0, 1),
             ApfsQueryResult::Error => {
                 self.read_errors = self.read_errors.saturating_add(1);
-                // Conservative fallback: still count apparent, do not claim unverified reclaimable.
                 return;
             }
         };
@@ -173,6 +191,9 @@ impl SpaceAccumulator {
             .direct_reclaimable
             .saturating_add(other.direct_reclaimable);
         self.direct_shared = self.direct_shared.saturating_add(other.direct_shared);
+        if let Some(t) = other.newest_mtime {
+            self.observe_mtime(t);
+        }
 
         for (&key, &val) in &other.hardlinks {
             self.hardlinks
@@ -208,9 +229,6 @@ impl SpaceAccumulator {
         let mut reclaimable = self.direct_reclaimable;
         let mut shared = self.direct_shared;
 
-        // First resolve hardlinks: an inode is only freed once all `nlink` directory
-        // entries pointing to it are inside the deletion set. If an unlinked hardlinked
-        // inode also belongs to an APFS clone group, combine it with `self.clones`.
         let mut extra_clones: FxHashMap<(u64, u64), CloneEntry> = FxHashMap::default();
 
         for (&(dev, _ino), entry) in &self.hardlinks {
@@ -245,7 +263,6 @@ impl SpaceAccumulator {
             }
         }
 
-        // Evaluate clone groups, merging any extra clone hits from resolved hardlinks.
         for (&key, &c) in &self.clones {
             let mut combined = c;
             if let Some(ex) = extra_clones.remove(&key) {
@@ -279,14 +296,26 @@ impl SpaceAccumulator {
             }
         }
 
+        let newest_mtime_secs = self
+            .newest_mtime
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs());
+
         SpaceStats {
             apparent_bytes: self.apparent_bytes,
             reclaimable_bytes: reclaimable,
             shared_bytes: shared,
             file_count: self.file_count,
             read_errors: self.read_errors,
+            newest_mtime_secs,
         }
     }
+}
+
+/// Return the `(st_dev, st_ino)` identity of a path without following symlinks.
+pub fn path_identity(path: &Path) -> Option<(u64, u64)> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    Some((meta.dev(), meta.ino()))
 }
 
 /// Remove redundant child paths when an ancestor path is already in the list,
@@ -318,6 +347,9 @@ pub fn scan_path_seq(path: &Path) -> SpaceAccumulator {
         acc.record_error();
         return acc;
     };
+    if let Ok(t) = root_meta.modified() {
+        acc.observe_mtime(t);
+    }
     if root_meta.file_type().is_symlink() {
         return acc;
     }
@@ -332,11 +364,18 @@ pub fn scan_path_seq(path: &Path) -> SpaceAccumulator {
     {
         match entry {
             Ok(ent) => {
-                if !ent.file_type().is_file() {
+                let ft = ent.file_type();
+                if ft.is_symlink() {
                     continue;
                 }
                 match ent.metadata() {
-                    Ok(meta) => acc.record_file(ent.path(), &meta),
+                    Ok(meta) => {
+                        if ft.is_file() {
+                            acc.record_file(ent.path(), &meta);
+                        } else if let Ok(t) = meta.modified() {
+                            acc.observe_mtime(t);
+                        }
+                    }
                     Err(_) => acc.record_error(),
                 }
             }
@@ -353,24 +392,25 @@ pub fn scan_path_parallel(path: &Path) -> SpaceAccumulator {
         acc.record_error();
         return acc;
     };
+    let mut root_acc = SpaceAccumulator::new();
+    if let Ok(t) = root_meta.modified() {
+        root_acc.observe_mtime(t);
+    }
     if root_meta.file_type().is_symlink() {
-        return SpaceAccumulator::new();
+        return root_acc;
     }
     if root_meta.file_type().is_file() {
-        let mut acc = SpaceAccumulator::new();
-        acc.record_file(path, &root_meta);
-        return acc;
+        root_acc.record_file(path, &root_meta);
+        return root_acc;
     }
 
     let root_dev = root_meta.dev();
     let Ok(rd) = std::fs::read_dir(path) else {
-        let mut acc = SpaceAccumulator::new();
-        acc.record_error();
-        return acc;
+        root_acc.record_error();
+        return root_acc;
     };
 
     let mut subdirs = Vec::new();
-    let mut root_acc = SpaceAccumulator::new();
 
     for entry in rd {
         let Ok(ent) = entry else {
@@ -391,6 +431,9 @@ pub fn scan_path_parallel(path: &Path) -> SpaceAccumulator {
         if meta.file_type().is_file() {
             root_acc.record_file(&p, &meta);
         } else if meta.file_type().is_dir() {
+            if let Ok(t) = meta.modified() {
+                root_acc.observe_mtime(t);
+            }
             subdirs.push(p);
         }
     }
@@ -499,12 +542,6 @@ fn query_apfs_attrs(path: &Path) -> ApfsQueryResult {
         forkattr: ATTR_CMNEXT_PRIVATESIZE | ATTR_CMNEXT_CLONEID | ATTR_CMNEXT_CLONE_REFCNT,
     };
 
-    // Response layout with FSOPT_PACK_INVAL_ATTRS:
-    //   0..4   u32 len
-    //   4..24  attribute_set_t returned (5 x u32: common, vol, dir, file, fork)
-    //   24..32 u64 ATTR_CMNEXT_PRIVATESIZE
-    //   32..40 u64 ATTR_CMNEXT_CLONEID
-    //   40..44 u32 ATTR_CMNEXT_CLONE_REFCNT
     let mut buf = [0u8; 64];
     let rc = unsafe {
         libc::getattrlist(
@@ -586,6 +623,7 @@ mod tests {
             "deleting one hardlink frees 0 bytes"
         );
         assert_eq!(s1.shared_bytes, s1.apparent_bytes);
+        assert!(s1.newest_mtime_secs.is_some());
 
         let a2 = scan_path_seq(&d2);
         let mut combined = a1;
@@ -619,7 +657,6 @@ mod tests {
             .status()
             .unwrap();
         if !status.success() {
-            // Non-APFS temp volume (rare on macOS): skip clone assertion.
             return;
         }
 
