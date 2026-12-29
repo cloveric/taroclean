@@ -1,16 +1,18 @@
 use crate::config::Config;
 use crate::format::shorten_home;
-use crate::safety::{inspect_git_safety, is_lockfile_held};
+use crate::safety::is_lockfile_held;
 use crate::scanner::{ActionKind, Category, DiscoveredItem};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-/// Discover TaroBird update sandboxes, release staging folders, and maintenance caches.
+/// Discover TaroBird update sandboxes, release distributions/preflights, and maintenance caches.
+/// All update sandboxes also receive full TreeFacts git/secret/mountpoint checks + `keep_updates`
+/// rollback retention in `scanner::run_scan_with_progress`.
 pub fn discover_updates_and_releases(cfg: &Config) -> Vec<DiscoveredItem> {
     let mut items = Vec::new();
 
-    // 1. ~/tarobird-update.noindex/* (excluding .maintenance.lock)
+    // 1. ~/tarobird-update.noindex/* (excluding dotfiles like .maintenance.lock)
     if let Some(root) = &cfg.tarobird_update_root
         && root.is_dir()
     {
@@ -31,6 +33,7 @@ pub fn discover_updates_and_releases(cfg: &Config) -> Vec<DiscoveredItem> {
                 items.push(DiscoveredItem {
                     category: Category::Updates,
                     label: format!("TaroBird update sandbox: {name}"),
+                    consequence: "旧版更新暂存沙盒；删除后无法回滚到该次更新快照".to_string(),
                     action: ActionKind::RemovePath { path: p.clone() },
                     path: Some(p),
                     hard_protection: if lock_held {
@@ -46,8 +49,8 @@ pub fn discover_updates_and_releases(cfg: &Config) -> Vec<DiscoveredItem> {
         }
     }
 
-    // 2. ~/Library/Application Support/TaroBirdRelease.noindex/{distribution-*,preflight-*,scripts-rc*}
-    //    Preserves bin/, config/, profiles/, receipts/, and newest `keep_releases` distributions.
+    // 2. ~/Library/Application Support/TaroBirdRelease.noindex/{distribution-*,preflight-*}
+    //    Preserves bin/, config/, profiles/, receipts/, scripts-rc*, and newest `keep_releases` distributions.
     if let Some(root) = &cfg.tarobird_release_root
         && root.is_dir()
         && let Ok(rd) = fs::read_dir(root)
@@ -69,6 +72,7 @@ pub fn discover_updates_and_releases(cfg: &Config) -> Vec<DiscoveredItem> {
                 items.push(DiscoveredItem {
                     category: Category::Updates,
                     label: format!("TaroBird release preflight: {name}"),
+                    consequence: "历史发版预检目录；可安全清除".to_string(),
                     action: ActionKind::RemovePath { path: p.clone() },
                     path: Some(p),
                     hard_protection: None,
@@ -89,6 +93,7 @@ pub fn discover_updates_and_releases(cfg: &Config) -> Vec<DiscoveredItem> {
             items.push(DiscoveredItem {
                 category: Category::Updates,
                 label: format!("TaroBird release dist: {name}"),
+                consequence: "历史发版分发暂存；最新发版已自动保留".to_string(),
                 action: ActionKind::RemovePath { path: p.clone() },
                 path: Some(p),
                 hard_protection,
@@ -119,6 +124,7 @@ pub fn discover_updates_and_releases(cfg: &Config) -> Vec<DiscoveredItem> {
             items.push(DiscoveredItem {
                 category: Category::Updates,
                 label: format!("TaroBird maintenance cache: {name}"),
+                consequence: "维护验收临时缓存；可安全清除".to_string(),
                 action: ActionKind::RemovePath { path: p.clone() },
                 path: Some(p),
                 hard_protection: None,
@@ -132,9 +138,9 @@ pub fn discover_updates_and_releases(cfg: &Config) -> Vec<DiscoveredItem> {
     items
 }
 
-/// Discover stale `*.noindex` scratch sandboxes under `scratch_roots` and TaroBird bot workspaces.
-/// Recursively checks root AND nested Git repositories for uncommitted changes, unpushed commits,
-/// and stashes so local work is never accidentally deleted.
+/// Discover stale `*.noindex` scratch sandboxes (strictly opt-in via `--all` or `-c scratch`).
+/// Deep Git / detached HEAD / external worktree / secrets / release artifacts / mountpoints are
+/// audited automatically in `scanner::run_scan_with_progress` from single-pass `TreeFacts`.
 pub fn discover_scratch(cfg: &Config) -> Vec<DiscoveredItem> {
     let mut items = Vec::new();
 
@@ -172,27 +178,16 @@ fn scan_noindex_children(root: &Path, prefix: &str, out: &mut Vec<DiscoveredItem
             continue;
         }
 
-        let git_report = inspect_git_safety(&p);
-        let hard_protection = git_report.protection_reason();
-        let note = if hard_protection.is_none() && git_report.repo_count > 0 {
-            Some(format!(
-                "contains {} clean git repo(s) (0 unpushed commits)",
-                git_report.repo_count
-            ))
-        } else {
-            None
-        };
-
         out.push(DiscoveredItem {
             category: Category::Scratch,
             label: format!("{prefix}: {}", shorten_home(&p)),
+            consequence: "临时 .noindex 沙盒目录；请先在详情区核对路径再勾选".to_string(),
             action: ActionKind::RemovePath { path: p.clone() },
             path: Some(p),
-            hard_protection,
+            hard_protection: None,
             skip_min_age: false,
-            // Opt-in category: never pre-selected in interactive TUI.
             default_selected: false,
-            note,
+            note: None,
         });
     }
 }

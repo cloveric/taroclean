@@ -30,8 +30,9 @@ const GRADLE_OUTPUT_MARKERS: &[&str] = &[
     ".transforms",
 ];
 
-/// Discover Rust `target/`, Swift `.build/`, Android Gradle `build`/`.gradle`,
-/// custom Xcode `-derivedDataPath`, and `node_modules/`.
+/// Discover Rust Cargo target dirs (including non-standard names via `.rustc_info.json`!),
+/// Swift `.build/`, Android Gradle `build`/`.gradle`, custom Xcode `-derivedDataPath`,
+/// Webpack/Remotion `node_modules/.cache/webpack`, and opt-in `node_modules/`.
 pub fn discover_builds(
     cfg: &Config,
     include_builds: bool,
@@ -92,14 +93,14 @@ fn walk_dir(
             continue;
         }
 
-        // 1. Rust Cargo targets: `target`, `target.noindex`, or `*-target.noindex`
-        if (name == "target" || name == "target.noindex" || name.ends_with("-target.noindex"))
-            && is_cargo_target_dir(&p, dir)
-        {
+        // 1. Rust Cargo target directories — detected by Cargo markers regardless of folder name!
+        //    (Catches `target`, `target.noindex`, `*-target.noindex`, `target-dump`, `win-224`, etc.)
+        if is_cargo_target_dir(&p, dir, &name) {
             if include_builds {
                 out.push(DiscoveredItem {
                     category: Category::Builds,
-                    label: format!("Rust target: {}", shorten_home(&p)),
+                    label: format!("Rust Cargo 编译产物: {}", shorten_home(&p)),
+                    consequence: "下次 `cargo build` 会重新编译，首次构建会稍慢".to_string(),
                     action: ActionKind::RemovePath { path: p.clone() },
                     path: Some(p),
                     hard_protection: None,
@@ -116,7 +117,8 @@ fn walk_dir(
             if include_builds {
                 out.push(DiscoveredItem {
                     category: Category::Builds,
-                    label: format!("Swift .build: {}", shorten_home(&p)),
+                    label: format!("SwiftPM .build: {}", shorten_home(&p)),
+                    consequence: "下次 `swift build` 会自动重建".to_string(),
                     action: ActionKind::RemovePath { path: p.clone() },
                     path: Some(p),
                     hard_protection: None,
@@ -128,17 +130,18 @@ fn walk_dir(
             continue;
         }
 
-        // 3. Android / Gradle `.gradle` inside a project (verified by gradle marker)
+        // 3. Android / Gradle `.gradle` inside a project
         if name == ".gradle" && is_gradle_dir(dir) {
             if include_builds {
                 let hard_protection = if activity.has_any_builder(&["gradle", "gradlew"]) {
-                    Some("active gradle build running".to_string())
+                    Some("active GradleDaemon/gradle build running".to_string())
                 } else {
                     None
                 };
                 out.push(DiscoveredItem {
                     category: Category::Builds,
-                    label: format!("Gradle cache: {}", shorten_home(&p)),
+                    label: format!("Gradle 项目缓存: {}", shorten_home(&p)),
+                    consequence: "下次 Gradle 构建时自动重新生成".to_string(),
                     action: ActionKind::RemovePath { path: p.clone() },
                     path: Some(p),
                     hard_protection,
@@ -150,17 +153,18 @@ fn walk_dir(
             continue;
         }
 
-        // 4. Android / Gradle `build` directory (verified by BOTH sibling gradle config AND Gradle output markers)
+        // 4. Android / Gradle `build` directory (verified by BOTH sibling gradle config AND output markers)
         if name == "build" && is_gradle_dir(dir) && is_verified_gradle_output(&p) {
             if include_builds {
                 let hard_protection = if activity.has_any_builder(&["gradle", "gradlew"]) {
-                    Some("active gradle build running".to_string())
+                    Some("active GradleDaemon/gradle build running".to_string())
                 } else {
                     None
                 };
                 out.push(DiscoveredItem {
                     category: Category::Builds,
-                    label: format!("Gradle build: {}", shorten_home(&p)),
+                    label: format!("Gradle 构建产物: {}", shorten_home(&p)),
+                    consequence: "下次 Android/Gradle 构建时自动重建".to_string(),
                     action: ActionKind::RemovePath { path: p.clone() },
                     path: Some(p),
                     hard_protection,
@@ -175,14 +179,15 @@ fn walk_dir(
         // 5. Custom Xcode `-derivedDataPath` directories (e.g. `dd-ios`, `DerivedData`)
         if is_xcode_derived_data_dir(&p) {
             if include_builds {
-                let hard_protection = if activity.has_any_builder(&["xcodebuild"]) {
-                    Some("active xcodebuild running".to_string())
+                let hard_protection = if activity.has_any_builder(&["xcodebuild", "Xcode"]) {
+                    Some("active Xcode/xcodebuild running".to_string())
                 } else {
                     None
                 };
                 out.push(DiscoveredItem {
                     category: Category::Builds,
                     label: format!("Xcode DerivedData: {}", shorten_home(&p)),
+                    consequence: "下次 Xcode 编译会重新索引和构建".to_string(),
                     action: ActionKind::RemovePath { path: p.clone() },
                     path: Some(p),
                     hard_protection,
@@ -194,12 +199,33 @@ fn walk_dir(
             continue;
         }
 
-        // 6. Node `node_modules` (verified by sibling `package.json`)
+        // 6. Node `node_modules` AND its inner `node_modules/.cache/webpack` (Remotion / bundler cache!)
         if name == "node_modules" {
+            if include_builds {
+                // Discover safe inner bundler caches WITHOUT deleting `node_modules` itself!
+                let wp_cache = p.join(".cache/webpack");
+                if wp_cache.is_dir() && !wp_cache.is_symlink() {
+                    out.push(DiscoveredItem {
+                        category: Category::Builds,
+                        label: format!("Webpack/Remotion 缓存: {}", shorten_home(&wp_cache)),
+                        consequence: "打包器编译缓存；保留 node_modules，下次打包略慢几秒"
+                            .to_string(),
+                        action: ActionKind::RemovePath {
+                            path: wp_cache.clone(),
+                        },
+                        path: Some(wp_cache),
+                        hard_protection: None,
+                        skip_min_age: false,
+                        default_selected: true,
+                        note: None,
+                    });
+                }
+            }
             if include_node && dir.join("package.json").is_file() {
                 out.push(DiscoveredItem {
                     category: Category::Node,
                     label: format!("node_modules: {}", shorten_home(&p)),
+                    consequence: "删除后需执行 npm/pnpm/bun install 恢复".to_string(),
                     action: ActionKind::RemovePath { path: p.clone() },
                     path: Some(p),
                     hard_protection: None,
@@ -208,11 +234,10 @@ fn walk_dir(
                     note: Some("restore via npm/pnpm/bun install".to_string()),
                 });
             }
-            // Never recurse inside node_modules.
+            // Never recurse deeply inside node_modules.
             continue;
         }
 
-        // Don't descend into .app / .xcarchive / .framework bundles
         if name.ends_with(".app")
             || name.ends_with(".xcarchive")
             || name.ends_with(".framework")
@@ -234,17 +259,23 @@ fn walk_dir(
     }
 }
 
-fn is_cargo_target_dir(target_dir: &Path, parent: &Path) -> bool {
-    if target_dir.join(".rustc_info.json").is_file()
-        || target_dir.join("CACHEDIR.TAG").is_file()
-        || target_dir.join(".cargo-lock").exists()
+fn is_cargo_target_dir(dir: &Path, parent: &Path, name: &str) -> bool {
+    // Explicit Cargo signature works for ANY directory name (e.g. `target-dump`, `win-224`, etc.)
+    if dir.join(".rustc_info.json").is_file()
+        && (dir.join("CACHEDIR.TAG").is_file()
+            || dir.join(".cargo-lock").exists()
+            || dir.join("debug").is_dir()
+            || dir.join("release").is_dir())
     {
         return true;
     }
-    if parent.join("Cargo.toml").is_file()
-        && (target_dir.join("debug").is_dir()
-            || target_dir.join("release").is_dir()
-            || target_dir.join("doc").is_dir())
+    if (name == "target" || name == "target.noindex" || name.ends_with("-target.noindex"))
+        && (dir.join("CACHEDIR.TAG").is_file()
+            || dir.join(".cargo-lock").exists()
+            || (parent.join("Cargo.toml").is_file()
+                && (dir.join("debug").is_dir()
+                    || dir.join("release").is_dir()
+                    || dir.join("doc").is_dir())))
     {
         return true;
     }

@@ -18,5 +18,7 @@ jobs:
         with:
           components: clippy, rustfmt
       - run: cargo fmt --all -- --check
-      - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test --all-targets
+      - run: cargo clippy -p taroclean-core -p taroclean --all-targets -- -D warnings
+      - run: cargo test -p taroclean-core -p taroclean --all-targets
+      - if: runner.os == 'macOS'
+        run: cargo clippy -p taroclean-app --all-targets -- -D warnings

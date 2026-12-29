@@ -5,8 +5,9 @@ use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
-use walkdir::WalkDir;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const MAX_FACT_LIST: usize = 32;
 
 #[derive(Debug, Clone, Copy, Default, Serialize)]
 pub struct SpaceStats {
@@ -22,8 +23,127 @@ pub struct SpaceStats {
     pub file_count: u64,
     /// Metadata/getattrlist read failures (e.g. permission denied or vanished file).
     pub read_errors: u64,
-    /// Newest modification timestamp (Unix seconds) observed across the entire walked tree.
-    pub newest_mtime_secs: Option<u64>,
+    /// Newest activity timestamp `max(mtime, ctime)` (Unix seconds) observed across the entire tree.
+    pub newest_activity_secs: Option<u64>,
+}
+
+/// Safety-relevant facts collected in a single pass during the APFS tree walk (zero extra I/O).
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct TreeFacts {
+    /// True if any nested directory/entry lives on a different device (`st_dev != root_dev`), i.e. a mountpoint.
+    pub has_mountpoint: bool,
+    /// True if `OWNER-HOLD.json` was seen anywhere inside the walked tree.
+    pub has_owner_hold: bool,
+    /// True if `activation.json` or `activation-job.json` was seen inside the tree.
+    pub activation_dirs: Vec<PathBuf>,
+    /// Any directory containing a `.git` file or directory at ANY depth.
+    pub git_repos: Vec<PathBuf>,
+    /// Sensitive credential/secret files found inside (e.g. `.env`, `*.jks`, `*.keystore`, `*.p12`, `*.p8`).
+    pub secret_files: Vec<String>,
+    /// Signed/distributable release artifacts found inside (`.dmg`, `.pkg`, `.ipa`, `.aab`, `.apk`, `.xcarchive`, `.dSYM`, `mapping.txt`).
+    pub release_artifacts: Vec<String>,
+}
+
+impl TreeFacts {
+    pub fn merge(&mut self, other: &TreeFacts) {
+        self.has_mountpoint |= other.has_mountpoint;
+        self.has_owner_hold |= other.has_owner_hold;
+        for d in &other.activation_dirs {
+            if self.activation_dirs.len() < MAX_FACT_LIST && !self.activation_dirs.contains(d) {
+                self.activation_dirs.push(d.clone());
+            }
+        }
+        for r in &other.git_repos {
+            if self.git_repos.len() < MAX_FACT_LIST && !self.git_repos.contains(r) {
+                self.git_repos.push(r.clone());
+            }
+        }
+        for s in &other.secret_files {
+            if self.secret_files.len() < MAX_FACT_LIST && !self.secret_files.contains(s) {
+                self.secret_files.push(s.clone());
+            }
+        }
+        for a in &other.release_artifacts {
+            if self.release_artifacts.len() < MAX_FACT_LIST && !self.release_artifacts.contains(a) {
+                self.release_artifacts.push(a.clone());
+            }
+        }
+    }
+
+    fn observe_entry(&mut self, path: &Path, is_dir: bool) {
+        let Some(name_os) = path.file_name() else {
+            return;
+        };
+        let name = name_os.to_string_lossy();
+        let lower = name.to_ascii_lowercase();
+
+        if name == ".git" {
+            if let Some(parent) = path.parent()
+                && self.git_repos.len() < MAX_FACT_LIST
+                && !self.git_repos.iter().any(|p| p == parent)
+            {
+                self.git_repos.push(parent.to_path_buf());
+            }
+            return;
+        }
+        if name == "OWNER-HOLD.json" {
+            self.has_owner_hold = true;
+            return;
+        }
+        if name == "activation.json" || name == "activation-job.json" {
+            if let Some(parent) = path.parent()
+                && self.activation_dirs.len() < MAX_FACT_LIST
+                && !self.activation_dirs.iter().any(|p| p == parent)
+            {
+                self.activation_dirs.push(parent.to_path_buf());
+            }
+            return;
+        }
+
+        if is_dir {
+            if (lower.ends_with(".xcarchive") || lower.ends_with(".dsym"))
+                && self.release_artifacts.len() < MAX_FACT_LIST
+            {
+                self.release_artifacts.push(name.into_owned());
+            }
+            return;
+        }
+
+        // File checks: secrets & release artifacts
+        if is_secret_filename(&lower) && self.secret_files.len() < MAX_FACT_LIST {
+            self.secret_files.push(name.to_string());
+        }
+        if is_release_artifact_filename(&lower) && self.release_artifacts.len() < MAX_FACT_LIST {
+            self.release_artifacts.push(name.to_string());
+        }
+    }
+}
+
+fn is_secret_filename(lower: &str) -> bool {
+    matches!(
+        lower,
+        ".env"
+            | ".env.local"
+            | ".env.production"
+            | ".env.prod"
+            | ".env.secret"
+            | "id_rsa"
+            | "id_ed25519"
+            | "id_ecdsa"
+    ) || lower.ends_with(".jks")
+        || lower.ends_with(".keystore")
+        || lower.ends_with(".p12")
+        || lower.ends_with(".p8")
+        || lower.ends_with(".mobileprovision")
+}
+
+fn is_release_artifact_filename(lower: &str) -> bool {
+    lower.ends_with(".dmg")
+        || lower.ends_with(".pkg")
+        || lower.ends_with(".ipa")
+        || lower.ends_with(".aab")
+        || lower.ends_with(".apk")
+        || lower == "mapping.txt"
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -52,11 +172,7 @@ struct CloneEntry {
     seen: u32,
 }
 
-/// Exact clone- and hardlink-aware disk space accumulator.
-///
-/// Multiple `SpaceAccumulator` instances computed for disjoint paths can be merged
-/// via [`SpaceAccumulator::merge`] to calculate the exact combined reclaimable space
-/// when deleting those paths together (revealing cross-directory APFS clones).
+/// Exact clone- and hardlink-aware disk space accumulator with single-pass safety facts.
 #[derive(Debug, Clone, Default)]
 pub struct SpaceAccumulator {
     apparent_bytes: u64,
@@ -64,7 +180,8 @@ pub struct SpaceAccumulator {
     read_errors: u64,
     direct_reclaimable: u64,
     direct_shared: u64,
-    newest_mtime: Option<SystemTime>,
+    newest_activity: Option<SystemTime>,
+    facts: TreeFacts,
     hardlinks: FxHashMap<(u64, u64), HardlinkEntry>,
     clones: FxHashMap<(u64, u64), CloneEntry>,
 }
@@ -74,15 +191,45 @@ impl SpaceAccumulator {
         Self::default()
     }
 
-    pub fn newest_mtime(&self) -> Option<SystemTime> {
-        self.newest_mtime
+    pub fn newest_activity(&self) -> Option<SystemTime> {
+        self.newest_activity
+    }
+
+    pub fn facts(&self) -> &TreeFacts {
+        &self.facts
+    }
+
+    /// Return the set of APFS clone group IDs `(dev, cid)` that appear inside this accumulator
+    /// and still have external references (`seen < refcnt`). Used for Clone Family grouping!
+    pub fn external_clone_keys(&self) -> Vec<(u64, u64)> {
+        let mut out = Vec::new();
+        for (&k, &c) in &self.clones {
+            if c.seen < c.refcnt && c.max_shared > 0 {
+                out.push(k);
+            }
+        }
+        out
     }
 
     #[inline]
-    fn observe_mtime(&mut self, t: SystemTime) {
-        match self.newest_mtime {
+    fn observe_time(&mut self, t: SystemTime) {
+        match self.newest_activity {
             Some(cur) if cur >= t => {}
-            _ => self.newest_mtime = Some(t),
+            _ => self.newest_activity = Some(t),
+        }
+    }
+
+    #[inline]
+    fn observe_meta_times(&mut self, meta: &std::fs::Metadata) {
+        if let Ok(m) = meta.modified() {
+            self.observe_time(m);
+        }
+        // Include ctime so `cp -p` / `rsync -a` preserving old mtime cannot bypass age guards!
+        let csec = meta.ctime();
+        if csec > 0 {
+            let cnsec = meta.ctime_nsec().clamp(0, 999_999_999) as u32;
+            let ct = UNIX_EPOCH + Duration::new(csec as u64, cnsec);
+            self.observe_time(ct);
         }
     }
 
@@ -121,7 +268,6 @@ impl SpaceAccumulator {
             entry.priv_sum = entry.priv_sum.saturating_add(priv_size);
             entry.seen = entry.seen.saturating_add(1);
         } else {
-            // Uncloned file (priv == alloc) or partially diverged clone (cref <= 1, priv < alloc).
             let effective_priv = priv_size.min(alloc);
             self.direct_reclaimable = self.direct_reclaimable.saturating_add(effective_priv);
             let diverged_shared = alloc.saturating_sub(effective_priv);
@@ -130,9 +276,8 @@ impl SpaceAccumulator {
     }
 
     pub fn record_file(&mut self, path: &Path, meta: &std::fs::Metadata) {
-        if let Ok(t) = meta.modified() {
-            self.observe_mtime(t);
-        }
+        self.observe_meta_times(meta);
+        self.facts.observe_entry(path, false);
         self.file_count = self.file_count.saturating_add(1);
         let alloc = meta.blocks().saturating_mul(512);
         self.apparent_bytes = self.apparent_bytes.saturating_add(alloc);
@@ -182,7 +327,6 @@ impl SpaceAccumulator {
         self.read_errors = self.read_errors.saturating_add(1);
     }
 
-    /// Merge another disjoint accumulator into `self`.
     pub fn merge(&mut self, other: &SpaceAccumulator) {
         self.apparent_bytes = self.apparent_bytes.saturating_add(other.apparent_bytes);
         self.file_count = self.file_count.saturating_add(other.file_count);
@@ -191,9 +335,10 @@ impl SpaceAccumulator {
             .direct_reclaimable
             .saturating_add(other.direct_reclaimable);
         self.direct_shared = self.direct_shared.saturating_add(other.direct_shared);
-        if let Some(t) = other.newest_mtime {
-            self.observe_mtime(t);
+        if let Some(t) = other.newest_activity {
+            self.observe_time(t);
         }
+        self.facts.merge(&other.facts);
 
         for (&key, &val) in &other.hardlinks {
             self.hardlinks
@@ -224,11 +369,9 @@ impl SpaceAccumulator {
         }
     }
 
-    /// Compute finalized exact stats for this accumulator.
     pub fn finalize(&self) -> SpaceStats {
         let mut reclaimable = self.direct_reclaimable;
         let mut shared = self.direct_shared;
-
         let mut extra_clones: FxHashMap<(u64, u64), CloneEntry> = FxHashMap::default();
 
         for (&(dev, _ino), entry) in &self.hardlinks {
@@ -296,8 +439,8 @@ impl SpaceAccumulator {
             }
         }
 
-        let newest_mtime_secs = self
-            .newest_mtime
+        let newest_activity_secs = self
+            .newest_activity
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map(|d| d.as_secs());
 
@@ -307,19 +450,16 @@ impl SpaceAccumulator {
             shared_bytes: shared,
             file_count: self.file_count,
             read_errors: self.read_errors,
-            newest_mtime_secs,
+            newest_activity_secs,
         }
     }
 }
 
-/// Return the `(st_dev, st_ino)` identity of a path without following symlinks.
 pub fn path_identity(path: &Path) -> Option<(u64, u64)> {
     let meta = std::fs::symlink_metadata(path).ok()?;
     Some((meta.dev(), meta.ino()))
 }
 
-/// Remove redundant child paths when an ancestor path is already in the list,
-/// preventing double-counting the same files as multiple links/clones.
 pub fn deduplicate_paths(paths: &[PathBuf]) -> Vec<PathBuf> {
     let mut normalized: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(paths.len());
     for p in paths {
@@ -340,6 +480,189 @@ pub fn deduplicate_paths(paths: &[PathBuf]) -> Vec<PathBuf> {
     kept_orig
 }
 
+/// Walk a directory tree without crossing mountpoints, while explicitly recording
+/// `facts.has_mountpoint = true` if any child resides on a different `st_dev`!
+fn walk_same_dev_seq(dir: &Path, root_dev: u64, acc: &mut SpaceAccumulator) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        acc.record_error();
+        return;
+    };
+    for entry in rd {
+        let Ok(ent) = entry else {
+            acc.record_error();
+            continue;
+        };
+        let p = ent.path();
+        let Ok(meta) = std::fs::symlink_metadata(&p) else {
+            acc.record_error();
+            continue;
+        };
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            continue;
+        }
+        if meta.dev() != root_dev {
+            acc.facts.has_mountpoint = true;
+            continue;
+        }
+        if ft.is_file() {
+            acc.record_file(&p, &meta);
+        } else if ft.is_dir() {
+            acc.observe_meta_times(&meta);
+            acc.facts.observe_entry(&p, true);
+            // Don't recurse inside `.git/` object database for secret/artifact scanning,
+            // but DO count its bytes!
+            if ent.file_name() == ".git" {
+                walk_git_bytes_only(&p, root_dev, acc);
+            } else {
+                walk_same_dev_seq(&p, root_dev, acc);
+            }
+        }
+    }
+}
+
+fn walk_git_bytes_only(dir: &Path, root_dev: u64, acc: &mut SpaceAccumulator) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        acc.record_error();
+        return;
+    };
+    for entry in rd {
+        let Ok(ent) = entry else {
+            acc.record_error();
+            continue;
+        };
+        let p = ent.path();
+        let Ok(meta) = std::fs::symlink_metadata(&p) else {
+            acc.record_error();
+            continue;
+        };
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            continue;
+        }
+        if meta.dev() != root_dev {
+            acc.facts.has_mountpoint = true;
+            continue;
+        }
+        if ft.is_file() {
+            // Observe times + APFS space without running secret/artifact filename checks on git objects
+            acc.observe_meta_times(&meta);
+            acc.file_count = acc.file_count.saturating_add(1);
+            let alloc = meta.blocks().saturating_mul(512);
+            acc.apparent_bytes = acc.apparent_bytes.saturating_add(alloc);
+            if alloc > 0 {
+                let dev = meta.dev();
+                let ino = meta.ino();
+                let nlink = meta.nlink().min(u32::MAX as u64) as u32;
+                let (apfs_known, priv_size, clone_id, clone_refcnt) = match query_apfs_attrs(&p) {
+                    ApfsQueryResult::Supported(attrs) => {
+                        (true, attrs.private_size, attrs.clone_id, attrs.clone_refcnt)
+                    }
+                    ApfsQueryResult::Unsupported => (false, alloc, 0, 1),
+                    ApfsQueryResult::Error => {
+                        acc.record_error();
+                        continue;
+                    }
+                };
+                if nlink > 1 {
+                    let e = acc
+                        .hardlinks
+                        .entry((dev, ino))
+                        .or_insert_with(|| HardlinkEntry {
+                            alloc,
+                            nlink,
+                            seen: 0,
+                            apfs_known,
+                            priv_size,
+                            clone_id,
+                            clone_refcnt,
+                        });
+                    e.seen = e.seen.saturating_add(1);
+                } else {
+                    acc.record_unlinked_inode(
+                        dev,
+                        alloc,
+                        apfs_known,
+                        priv_size,
+                        clone_id,
+                        clone_refcnt,
+                    );
+                }
+            }
+        } else if ft.is_dir() {
+            acc.observe_meta_times(&meta);
+            walk_git_bytes_only(&p, root_dev, acc);
+        }
+    }
+}
+
+/// Fast metadata-only scan of safety facts & newest `max(mtime, ctime)` (skips `getattrlist`).
+/// Used right before deleting an item for per-item TOCTOU re-verification!
+pub fn scan_tree_facts_fast(path: &Path) -> (TreeFacts, Option<SystemTime>) {
+    let mut facts = TreeFacts::default();
+    let mut newest: Option<SystemTime> = None;
+
+    let observe_t = |newest: &mut Option<SystemTime>, meta: &std::fs::Metadata| {
+        if let Ok(m) = meta.modified()
+            && newest.is_none_or(|c| m > c)
+        {
+            *newest = Some(m);
+        }
+        let csec = meta.ctime();
+        if csec > 0 {
+            let cnsec = meta.ctime_nsec().clamp(0, 999_999_999) as u32;
+            let ct = UNIX_EPOCH + Duration::new(csec as u64, cnsec);
+            if newest.is_none_or(|c| ct > c) {
+                *newest = Some(ct);
+            }
+        }
+    };
+
+    let Ok(root_meta) = std::fs::symlink_metadata(path) else {
+        return (facts, newest);
+    };
+    observe_t(&mut newest, &root_meta);
+    if root_meta.file_type().is_symlink() || root_meta.file_type().is_file() {
+        if root_meta.file_type().is_file() {
+            facts.observe_entry(path, false);
+        }
+        return (facts, newest);
+    }
+
+    let root_dev = root_meta.dev();
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                continue;
+            };
+            let ft = meta.file_type();
+            if ft.is_symlink() {
+                continue;
+            }
+            if meta.dev() != root_dev {
+                facts.has_mountpoint = true;
+                continue;
+            }
+            observe_t(&mut newest, &meta);
+            if ft.is_dir() {
+                facts.observe_entry(&p, true);
+                if entry.file_name() != ".git" {
+                    stack.push(p);
+                }
+            } else if ft.is_file() {
+                facts.observe_entry(&p, false);
+            }
+        }
+    }
+
+    (facts, newest)
+}
+
 /// Measure a single file or directory tree sequentially.
 pub fn scan_path_seq(path: &Path) -> SpaceAccumulator {
     let mut acc = SpaceAccumulator::new();
@@ -347,9 +670,7 @@ pub fn scan_path_seq(path: &Path) -> SpaceAccumulator {
         acc.record_error();
         return acc;
     };
-    if let Ok(t) = root_meta.modified() {
-        acc.observe_mtime(t);
-    }
+    acc.observe_meta_times(&root_meta);
     if root_meta.file_type().is_symlink() {
         return acc;
     }
@@ -357,31 +678,8 @@ pub fn scan_path_seq(path: &Path) -> SpaceAccumulator {
         acc.record_file(path, &root_meta);
         return acc;
     }
-
-    for entry in WalkDir::new(path)
-        .follow_links(false)
-        .same_file_system(true)
-    {
-        match entry {
-            Ok(ent) => {
-                let ft = ent.file_type();
-                if ft.is_symlink() {
-                    continue;
-                }
-                match ent.metadata() {
-                    Ok(meta) => {
-                        if ft.is_file() {
-                            acc.record_file(ent.path(), &meta);
-                        } else if let Ok(t) = meta.modified() {
-                            acc.observe_mtime(t);
-                        }
-                    }
-                    Err(_) => acc.record_error(),
-                }
-            }
-            Err(_) => acc.record_error(),
-        }
-    }
+    acc.facts.observe_entry(path, true);
+    walk_same_dev_seq(path, root_meta.dev(), &mut acc);
     acc
 }
 
@@ -393,9 +691,7 @@ pub fn scan_path_parallel(path: &Path) -> SpaceAccumulator {
         return acc;
     };
     let mut root_acc = SpaceAccumulator::new();
-    if let Ok(t) = root_meta.modified() {
-        root_acc.observe_mtime(t);
-    }
+    root_acc.observe_meta_times(&root_meta);
     if root_meta.file_type().is_symlink() {
         return root_acc;
     }
@@ -403,6 +699,7 @@ pub fn scan_path_parallel(path: &Path) -> SpaceAccumulator {
         root_acc.record_file(path, &root_meta);
         return root_acc;
     }
+    root_acc.facts.observe_entry(path, true);
 
     let root_dev = root_meta.dev();
     let Ok(rd) = std::fs::read_dir(path) else {
@@ -410,7 +707,7 @@ pub fn scan_path_parallel(path: &Path) -> SpaceAccumulator {
         return root_acc;
     };
 
-    let mut subdirs = Vec::new();
+    let mut subdirs: Vec<(PathBuf, bool)> = Vec::new();
 
     for entry in rd {
         let Ok(ent) = entry else {
@@ -422,19 +719,20 @@ pub fn scan_path_parallel(path: &Path) -> SpaceAccumulator {
             root_acc.record_error();
             continue;
         };
-        if meta.file_type().is_symlink() {
+        let ft = meta.file_type();
+        if ft.is_symlink() {
             continue;
         }
         if meta.dev() != root_dev {
+            root_acc.facts.has_mountpoint = true;
             continue;
         }
-        if meta.file_type().is_file() {
+        if ft.is_file() {
             root_acc.record_file(&p, &meta);
-        } else if meta.file_type().is_dir() {
-            if let Ok(t) = meta.modified() {
-                root_acc.observe_mtime(t);
-            }
-            subdirs.push(p);
+        } else if ft.is_dir() {
+            root_acc.observe_meta_times(&meta);
+            root_acc.facts.observe_entry(&p, true);
+            subdirs.push((p, ent.file_name() == ".git"));
         }
     }
 
@@ -442,13 +740,21 @@ pub fn scan_path_parallel(path: &Path) -> SpaceAccumulator {
         return root_acc;
     }
 
-    let sub_acc = subdirs.par_iter().map(|sub| scan_path_seq(sub)).reduce(
-        SpaceAccumulator::new,
-        |mut a, b| {
+    let sub_acc = subdirs
+        .par_iter()
+        .map(|(sub, is_git)| {
+            let mut acc = SpaceAccumulator::new();
+            if *is_git {
+                walk_git_bytes_only(sub, root_dev, &mut acc);
+            } else {
+                walk_same_dev_seq(sub, root_dev, &mut acc);
+            }
+            acc
+        })
+        .reduce(SpaceAccumulator::new, |mut a, b| {
             a.merge(&b);
             a
-        },
-    );
+        });
 
     root_acc.merge(&sub_acc);
     root_acc
@@ -620,12 +926,9 @@ mod tests {
         let s1 = a1.finalize();
         assert_eq!(s1.file_count, 1);
         assert!(s1.apparent_bytes >= 256 * 1024);
-        assert_eq!(
-            s1.reclaimable_bytes, 0,
-            "deleting one hardlink frees 0 bytes"
-        );
+        assert_eq!(s1.reclaimable_bytes, 0);
         assert_eq!(s1.shared_bytes, s1.apparent_bytes);
-        assert!(s1.newest_mtime_secs.is_some());
+        assert!(s1.newest_activity_secs.is_some());
 
         let a2 = scan_path_seq(&d2);
         let mut combined = a1;
@@ -664,19 +967,35 @@ mod tests {
 
         let acc1 = scan_path_seq(&d1);
         let s1 = acc1.finalize();
-        assert_eq!(s1.reclaimable_bytes, 0, "one clone of two frees 0 bytes");
+        assert_eq!(s1.reclaimable_bytes, 0);
         assert!(s1.shared_bytes >= 1024 * 1024);
 
         let acc2 = scan_path_seq(&d2);
         let mut combined = acc1;
         combined.merge(&acc2);
         let sc = combined.finalize();
-        assert!(
-            sc.reclaimable_bytes >= 1024 * 1024,
-            "deleting both clones frees the full extent"
-        );
+        assert!(sc.reclaimable_bytes >= 1024 * 1024);
         assert_eq!(sc.shared_bytes, 0);
         assert!(sc.apparent_bytes >= 2 * 1024 * 1024);
+    }
+
+    #[test]
+    fn tree_facts_captures_deep_git_secrets_and_release_artifacts() {
+        let dir = TempDir::new().unwrap();
+        let deep = dir.path().join("1/2/3/4/repo");
+        fs::create_dir_all(deep.join(".git")).unwrap();
+        fs::write(deep.join("release.jks"), b"secret").unwrap();
+        fs::write(deep.join("App_signed.dmg"), b"dmg").unwrap();
+
+        let acc = scan_path_parallel(dir.path());
+        assert_eq!(acc.facts().git_repos.len(), 1);
+        assert!(acc.facts().secret_files.iter().any(|s| s == "release.jks"));
+        assert!(
+            acc.facts()
+                .release_artifacts
+                .iter()
+                .any(|s| s == "App_signed.dmg")
+        );
     }
 
     #[test]

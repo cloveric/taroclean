@@ -56,6 +56,19 @@ pub fn format_age(dur: Duration) -> String {
     }
 }
 
+pub fn format_age_zh(dur: Duration) -> String {
+    let secs = dur.as_secs();
+    if secs < 60 {
+        format!("{secs} 秒前")
+    } else if secs < 3600 {
+        format!("{} 分钟前", secs / 60)
+    } else if secs < 86400 {
+        format!("{} 小时前", secs / 3600)
+    } else {
+        format!("{} 天未动", secs / 86400)
+    }
+}
+
 pub fn shorten_home(path: &Path) -> String {
     if let Some(home) = std::env::var_os("HOME") {
         let home_path = Path::new(&home);
@@ -87,7 +100,7 @@ pub fn parse_duration_spec(raw: &str) -> Result<Duration> {
     } else if let Some(v) = s.strip_suffix('w') {
         (v, "w")
     } else {
-        bail!("invalid duration '{raw}': expected suffix s, m, h, d, or w (e.g. 6h, 7d, 0)");
+        bail!("invalid duration '{raw}': expected suffix s, m, h, d, or w (e.g. 24h, 7d, 0)");
     };
 
     let n: u64 = num_part
@@ -139,7 +152,7 @@ pub fn parse_size_spec(raw: &str) -> Result<u64> {
         }
     }
     let val: u64 = s.parse().with_context(|| {
-        format!("invalid size '{raw}': expected bytes or suffix like 50G, 500M")
+        format!("invalid size '{raw}': expected bytes or suffix like 100M, 50G")
     })?;
     Ok(val)
 }
@@ -161,15 +174,15 @@ mod tests {
     fn parses_durations_and_sizes() {
         assert_eq!(parse_duration_spec("0").unwrap(), Duration::ZERO);
         assert_eq!(
-            parse_duration_spec("6h").unwrap(),
-            Duration::from_secs(21600)
+            parse_duration_spec("24h").unwrap(),
+            Duration::from_secs(86400)
         );
         assert_eq!(
             parse_duration_spec("7d").unwrap(),
             Duration::from_secs(7 * 86400)
         );
         assert_eq!(parse_size_spec("50G").unwrap(), 50 * 1024 * 1024 * 1024);
-        assert_eq!(parse_size_spec("256M").unwrap(), 256 * 1024 * 1024);
+        assert_eq!(parse_size_spec("100M").unwrap(), 100 * 1024 * 1024);
         assert_eq!(parse_size_spec("1024").unwrap(), 1024);
     }
 }

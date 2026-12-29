@@ -1,0 +1,19 @@
+[package]
+name = "taroclean-app"
+description = "Native pure-Rust macOS desktop GUI for taroclean powered by GPUI"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "taroclean-app"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+gpui-kit.workspace = true
+rustc-hash.workspace = true
+taroclean-core = { path = "../taroclean-core" }

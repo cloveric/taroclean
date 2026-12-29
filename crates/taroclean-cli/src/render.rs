@@ -1,17 +1,4 @@
-use crate::apfs::{SpaceStats, scan_path_parallel, scan_paths_combined, volume_space};
 use crate::cli::{CleanArgs, ConfigAction, FreedArgs, ScanArgs, SnapshotAction, TopArgs, UiArgs};
-use crate::config::Config;
-use crate::format::{
-    format_age, format_bytes, format_bytes_signed, format_count, parse_duration_spec,
-    parse_size_spec, shorten_home,
-};
-use crate::safety::{ActivitySnapshot, remove_path, verify_before_delete};
-use crate::scanner::snapshots::{
-    delete_local_snapshot, list_local_snapshots, thin_local_snapshots,
-};
-use crate::scanner::{
-    ActionKind, Candidate, Category, ScanOptions, ScanReport, combine_candidates, run_scan,
-};
 use anyhow::{Context, Result, bail};
 use indicatif::{ProgressBar, ProgressStyle};
 use owo_colors::{OwoColorize, Stream, Style};
@@ -20,8 +7,20 @@ use serde::Serialize;
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::mpsc::Sender;
 use std::time::Duration;
+use taroclean_core::apfs::{SpaceStats, scan_path_parallel, scan_paths_combined, volume_space};
+use taroclean_core::cleaner::{CleanProgressEvent, execute_clean_batch};
+use taroclean_core::config::{Config, expand_tilde, home_dir};
+use taroclean_core::format::{
+    format_age, format_bytes, format_bytes_signed, format_count, parse_duration_spec,
+    parse_size_spec, shorten_home,
+};
+use taroclean_core::scanner::snapshots::{
+    delete_local_snapshot, list_local_snapshots, thin_local_snapshots,
+};
+use taroclean_core::scanner::{
+    Candidate, Category, ScanOptions, ScanReport, combine_candidates, run_scan_with_progress,
+};
 
 fn resolve_categories(explicit: &[Category], all: bool) -> Vec<Category> {
     if !explicit.is_empty() {
@@ -32,6 +31,21 @@ fn resolve_categories(explicit: &[Category], all: bool) -> Vec<Category> {
     } else {
         Category::SAFE_DEFAULT.to_vec()
     }
+}
+
+pub fn cmd_gui() -> Result<()> {
+    let app_bundle = home_dir().join("Applications/TaroClean.app");
+    if cfg!(target_os = "macos") && app_bundle.is_dir() {
+        Command::new("/usr/bin/open")
+            .arg(&app_bundle)
+            .spawn()
+            .with_context(|| format!("failed to open {}", app_bundle.display()))?;
+        return Ok(());
+    }
+    Command::new("taroclean-app")
+        .spawn()
+        .context("failed to launch `taroclean-app` (build & install crates/taroclean-app first)")?;
+    Ok(())
 }
 
 pub fn cmd_ui(cfg: &Config, args: UiArgs) -> Result<()> {
@@ -50,6 +64,7 @@ pub fn cmd_ui(cfg: &Config, args: UiArgs) -> Result<()> {
         min_age,
         min_size_bytes,
         include_heavy_caches: args.all,
+        include_insights: false,
         ignore_age: args.force,
         extra_roots: args.root,
         show_progress: false,
@@ -65,18 +80,44 @@ pub fn cmd_scan(cfg: &Config, args: ScanArgs) -> Result<()> {
     let categories = resolve_categories(&args.category, args.all);
     let show_progress = !args.json && io::stderr().is_terminal();
 
-    let report = run_scan(
+    let pb = if show_progress {
+        let bar = ProgressBar::new_spinner();
+        bar.set_style(
+            ProgressStyle::with_template(
+                "{spinner:.cyan} Scanning [{bar:28.cyan/dim}] {pos}/{len} {wide_msg}",
+            )
+            .unwrap()
+            .progress_chars("=> "),
+        );
+        Some(bar)
+    } else {
+        None
+    };
+
+    let report = run_scan_with_progress(
         cfg,
         &ScanOptions {
             categories,
             min_age,
             min_size_bytes,
             include_heavy_caches: args.all,
+            include_insights: args.insights,
             ignore_age: args.force,
             extra_roots: args.root,
             show_progress,
         },
+        |p| {
+            if let Some(bar) = &pb {
+                bar.set_length(p.total as u64);
+                bar.set_position(p.done as u64);
+                bar.set_message(p.current_label);
+            }
+        },
     );
+
+    if let Some(bar) = pb {
+        bar.finish_and_clear();
+    }
 
     if args.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
@@ -93,10 +134,10 @@ fn render_bar(ratio: f64, width: usize) -> String {
 }
 
 pub fn print_scan_report(report: &ScanReport) {
-    let home = crate::config::home_dir();
+    let home = home_dir();
     let rule = "─".repeat(78);
-
     let box_inner_w = 78usize;
+
     let title_plain = format!(
         " taroclean v{} · APFS Clone-Aware Disk Audit (read-only)",
         env!("CARGO_PKG_VERSION")
@@ -150,7 +191,7 @@ pub fn print_scan_report(report: &ScanReport) {
 
     if !report.active_builders.is_empty() {
         println!(
-            "{} Active build processes detected (protected automatically): {}",
+            "{} Active build/emulator processes detected (protected automatically): {}",
             "▲ Warning:"
                 .if_supports_color(Stream::Stdout, |t| t.style(Style::new().bold().yellow())),
             report.active_builders.join(", ")
@@ -159,7 +200,7 @@ pub fn print_scan_report(report: &ScanReport) {
 
     if !report.local_snapshots.is_empty() {
         println!(
-            "{} {} APFS local snapshot(s) present — deleted files may remain pinned until snapshots are removed/thinned (`taroclean snapshots`).",
+            "{} {} APFS local snapshot(s) present — deleted files may remain pinned until snapshots are pruned (`taroclean snapshots`).",
             "● Note:".if_supports_color(Stream::Stdout, |t| t.style(Style::new().bold().yellow())),
             report.local_snapshots.len()
         );
@@ -167,63 +208,84 @@ pub fn print_scan_report(report: &ScanReport) {
 
     println!();
 
-    if report.candidates.is_empty() {
+    if report.candidates.is_empty() && report.insights.is_empty() {
         println!(
             "{}",
-            "✓ No matching cache, build, or snapshot items found."
+            "✓ No matching large cache, build, simulator, or snapshot items found."
                 .if_supports_color(Stream::Stdout, |t| t.green())
         );
         return;
     }
 
-    // Category overview table
-    println!(
-        "  {:<11} {:>7} {:>7} {:>12} {:>12} {:>12}",
-        "CATEGORY".if_supports_color(Stream::Stdout, |t| t.style(Style::new().bold().cyan())),
-        "CLEAN".if_supports_color(Stream::Stdout, |t| t.style(Style::new().bold().cyan())),
-        "LOCKED".if_supports_color(Stream::Stdout, |t| t.style(Style::new().bold().cyan())),
-        "RECLAIMABLE".if_supports_color(Stream::Stdout, |t| t.style(Style::new().bold().cyan())),
-        "APPARENT".if_supports_color(Stream::Stdout, |t| t.style(Style::new().bold().cyan())),
-        "SYNERGY".if_supports_color(Stream::Stdout, |t| t.style(Style::new().bold().cyan())),
-    );
-    println!(
-        "  {}",
-        "─"
-            .repeat(66)
-            .if_supports_color(Stream::Stdout, |t| t.dimmed())
-    );
-
-    for &cat in Category::ALL {
-        let items: Vec<&Candidate> = report
-            .candidates
-            .iter()
-            .filter(|c| c.category == cat)
-            .collect();
-        if items.is_empty() {
-            continue;
-        }
-        let cleanable: Vec<&Candidate> =
-            items.iter().copied().filter(|c| c.is_cleanable()).collect();
-        let locked = items.len().saturating_sub(cleanable.len());
-        let (comb, _, syn) = combine_candidates(cleanable.iter().copied());
-        let syn_str = if syn > 0 {
-            format!("+{}", format_bytes(syn))
-        } else {
-            "-".to_string()
-        };
+    if !report.candidates.is_empty() {
         println!(
             "  {:<11} {:>7} {:>7} {:>12} {:>12} {:>12}",
-            cat.label(),
-            cleanable.len(),
-            locked,
-            format_bytes(comb.reclaimable_bytes).if_supports_color(Stream::Stdout, |t| t.green()),
-            format_bytes(comb.apparent_bytes),
-            syn_str.if_supports_color(Stream::Stdout, |t| t.cyan()),
+            "CATEGORY".if_supports_color(Stream::Stdout, |t| t.style(Style::new().bold().cyan())),
+            "CLEAN".if_supports_color(Stream::Stdout, |t| t.style(Style::new().bold().cyan())),
+            "LOCKED".if_supports_color(Stream::Stdout, |t| t.style(Style::new().bold().cyan())),
+            "RECLAIMABLE"
+                .if_supports_color(Stream::Stdout, |t| t.style(Style::new().bold().cyan())),
+            "APPARENT".if_supports_color(Stream::Stdout, |t| t.style(Style::new().bold().cyan())),
+            "SYNERGY".if_supports_color(Stream::Stdout, |t| t.style(Style::new().bold().cyan())),
         );
-    }
-    println!();
+        println!(
+            "  {}",
+            "─"
+                .repeat(66)
+                .if_supports_color(Stream::Stdout, |t| t.dimmed())
+        );
 
-    // Detailed per-category sections
+        for &cat in Category::ALL {
+            let items: Vec<&Candidate> = report
+                .candidates
+                .iter()
+                .filter(|c| c.category == cat)
+                .collect();
+            if items.is_empty() {
+                continue;
+            }
+            let cleanable: Vec<&Candidate> =
+                items.iter().copied().filter(|c| c.is_cleanable()).collect();
+            let locked = items.len().saturating_sub(cleanable.len());
+            let (comb, _, syn) = combine_candidates(cleanable.iter().copied());
+            let syn_str = if syn > 0 {
+                format!("+{}", format_bytes(syn))
+            } else {
+                "-".to_string()
+            };
+            println!(
+                "  {:<11} {:>7} {:>7} {:>12} {:>12} {:>12}",
+                cat.label(),
+                cleanable.len(),
+                locked,
+                format_bytes(comb.reclaimable_bytes)
+                    .if_supports_color(Stream::Stdout, |t| t.green()),
+                format_bytes(comb.apparent_bytes),
+                syn_str.if_supports_color(Stream::Stdout, |t| t.cyan()),
+            );
+        }
+        println!();
+    }
+
+    if !report.clone_families.is_empty() {
+        println!(
+            "{}",
+            "APFS Clone Families (delete together to unlock shared extents):"
+                .if_supports_color(Stream::Stdout, |t| t.style(Style::new().bold().cyan()))
+        );
+        for fam in &report.clone_families {
+            println!(
+                "  {:>10}  {} (apparent {}, +{} clone synergy)",
+                format_bytes(fam.combined_stats.reclaimable_bytes)
+                    .if_supports_color(Stream::Stdout, |t| t.style(Style::new().bold().green())),
+                fam.title,
+                format_bytes(fam.combined_stats.apparent_bytes),
+                format_bytes(fam.synergy_bytes).if_supports_color(Stream::Stdout, |t| t.cyan()),
+            );
+        }
+        println!();
+    }
+
     for &cat in Category::ALL {
         let items: Vec<&Candidate> = report
             .candidates
@@ -257,7 +319,6 @@ pub fn print_scan_report(report: &ScanReport) {
 
         for item in &items {
             let is_non_path = item.path.is_none();
-
             let size_col = if is_non_path {
                 format!("{:>10}", "action")
             } else {
@@ -326,7 +387,25 @@ pub fn print_scan_report(report: &ScanReport) {
                 status
             );
         }
+        println!();
+    }
 
+    if !report.insights.is_empty() {
+        println!(
+            "{}",
+            "[insights] Read-Only Large Storage (never deleted by taroclean)"
+                .if_supports_color(Stream::Stdout, |t| t.style(Style::new().bold().magenta()))
+        );
+        for ins in &report.insights {
+            println!(
+                "  {:>10}  {} ({}) — {}",
+                format_bytes(ins.stats.apparent_bytes),
+                ins.title,
+                shorten_home(&ins.path),
+                ins.subtitle
+                    .if_supports_color(Stream::Stdout, |t| t.dimmed()),
+            );
+        }
         println!();
     }
 
@@ -388,129 +467,11 @@ pub fn print_scan_report(report: &ScanReport) {
     }
     println!();
     println!(
-        "Run {} for the interactive TUI dashboard, or {} to clean directly.",
+        "Run {} for the desktop GUI, {} for terminal TUI, or {} to clean directly.",
+        "taroclean gui".if_supports_color(Stream::Stdout, |t| t.cyan()),
         "taroclean".if_supports_color(Stream::Stdout, |t| t.cyan()),
-        "taroclean clean --apply".if_supports_color(Stream::Stdout, |t| t.cyan())
+        "taroclean clean -c builds --apply".if_supports_color(Stream::Stdout, |t| t.cyan())
     );
-}
-
-#[derive(Debug, Clone)]
-pub enum CleanProgressEvent {
-    Starting {
-        label: String,
-    },
-    ItemDone {
-        succeeded: bool,
-        skipped: bool,
-    },
-    Finished {
-        succeeded: usize,
-        skipped: usize,
-        failed_list: Vec<(String, String)>,
-    },
-}
-
-pub struct CleanBatchSummary {
-    pub succeeded: usize,
-    pub skipped: usize,
-    pub failed: Vec<(String, String)>,
-}
-
-/// Execute deletion for a batch of verified candidates with fresh TOCTOU safety checks
-/// right before removing each path.
-pub fn execute_clean_batch(
-    items: &[Candidate],
-    use_trash: bool,
-    tx: Option<&Sender<CleanProgressEvent>>,
-) -> CleanBatchSummary {
-    // Capture fresh process/lsof snapshot right before deletion starts!
-    let fresh_activity = ActivitySnapshot::capture();
-
-    let mut succeeded = 0usize;
-    let mut skipped = 0usize;
-    let mut failed: Vec<(String, String)> = Vec::new();
-
-    for item in items {
-        if let Some(ch) = tx {
-            let _ = ch.send(CleanProgressEvent::Starting {
-                label: item.label.clone(),
-            });
-        }
-
-        let res = execute_candidate_safe(item, use_trash, &fresh_activity);
-        match res {
-            Ok(()) => {
-                succeeded += 1;
-                if let Some(ch) = tx {
-                    let _ = ch.send(CleanProgressEvent::ItemDone {
-                        succeeded: true,
-                        skipped: false,
-                    });
-                }
-            }
-            Err(err) => {
-                let msg = err.to_string();
-                let is_skip = msg.starts_with("skipped:") || msg.contains("inode changed");
-                if is_skip {
-                    skipped += 1;
-                }
-                failed.push((item.label.clone(), msg));
-                if let Some(ch) = tx {
-                    let _ = ch.send(CleanProgressEvent::ItemDone {
-                        succeeded: false,
-                        skipped: is_skip,
-                    });
-                }
-            }
-        }
-    }
-
-    if let Some(ch) = tx {
-        let _ = ch.send(CleanProgressEvent::Finished {
-            succeeded,
-            skipped,
-            failed_list: failed.clone(),
-        });
-    }
-
-    CleanBatchSummary {
-        succeeded,
-        skipped,
-        failed,
-    }
-}
-
-fn execute_candidate_safe(
-    item: &Candidate,
-    use_trash: bool,
-    fresh_activity: &ActivitySnapshot,
-) -> Result<()> {
-    if item.hard_protected {
-        bail!(
-            "skipped: hard-protected ({})",
-            item.protected_reason.as_deref().unwrap_or("protected")
-        );
-    }
-    match &item.action {
-        ActionKind::RemovePath { path } => {
-            verify_before_delete(path, item.identity, fresh_activity)?;
-            remove_path(path, use_trash)
-        }
-        ActionKind::RemoveLocalSnapshot { timestamp, .. } => delete_local_snapshot(timestamp),
-        ActionKind::PruneUnavailableSimulators { .. } => {
-            let out = Command::new("/usr/bin/xcrun")
-                .args(["simctl", "delete", "unavailable"])
-                .output()
-                .context("failed to run `xcrun simctl delete unavailable`")?;
-            if !out.status.success() {
-                bail!(
-                    "xcrun simctl delete unavailable failed: {}",
-                    String::from_utf8_lossy(&out.stderr).trim()
-                );
-            }
-            Ok(())
-        }
-    }
 }
 
 #[derive(Debug, Serialize)]
@@ -550,7 +511,6 @@ pub fn cmd_clean(cfg: &Config, args: CleanArgs) -> Result<()> {
     let min_size_bytes = parse_size_spec(min_size_str)?;
     let is_tty = io::stdin().is_terminal() && io::stdout().is_terminal();
 
-    // Launch full-screen TUI when interactive (TTY without --apply / --dry-run / --json)
     let launch_tui = args.interactive || (!args.apply && !args.dry_run && is_tty && !args.json);
     if launch_tui {
         if !is_tty {
@@ -562,6 +522,7 @@ pub fn cmd_clean(cfg: &Config, args: CleanArgs) -> Result<()> {
             min_age,
             min_size_bytes,
             include_heavy_caches: args.all,
+            include_insights: false,
             ignore_age: args.force,
             extra_roots: args.root,
             show_progress: false,
@@ -569,34 +530,42 @@ pub fn cmd_clean(cfg: &Config, args: CleanArgs) -> Result<()> {
         return crate::tui::run_tui(cfg.clone(), opts, args.trash);
     }
 
-    // Safety guard for non-interactive `--apply`: require explicit `--category` or `--all`
-    // so a bare `taroclean clean --apply` never blindly deletes multiple categories.
     if args.apply && args.category.is_empty() && !args.all {
         bail!(
-            "refusing `clean --apply` without explicit scope: specify `-c updates,builds,...` or `--all`, or run `taroclean` to choose items interactively in the TUI"
+            "refusing `clean --apply` without explicit scope: specify `-c updates,builds,...` or `--all`, or run `taroclean gui` / `taroclean` to choose items interactively"
         );
     }
 
     let categories = resolve_categories(&args.category, args.all);
     let show_progress = !args.json && io::stderr().is_terminal();
 
-    let report = run_scan(
+    let report = run_scan_with_progress(
         cfg,
         &ScanOptions {
-            categories,
+            categories: categories.clone(),
             min_age,
             min_size_bytes,
             include_heavy_caches: args.all,
+            include_insights: false,
             ignore_age: args.force,
             extra_roots: args.root,
             show_progress,
         },
+        |_| {},
     );
 
+    // Respect `default_selected` unless `--include-opt-in` OR the user explicitly requested that opt-in category via `-c`!
+    let explicit_cats: std::collections::HashSet<Category> =
+        args.category.iter().copied().collect();
     let selected: Vec<Candidate> = report
         .candidates
         .into_iter()
-        .filter(|c| c.is_cleanable())
+        .filter(|c| {
+            c.is_cleanable()
+                && (c.default_selected
+                    || args.include_opt_in
+                    || explicit_cats.contains(&c.category))
+        })
         .collect();
 
     if selected.is_empty() {
@@ -617,7 +586,7 @@ pub fn cmd_clean(cfg: &Config, args: CleanArgs) -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&out)?);
         } else {
             println!(
-                "Nothing eligible to clean (pass `--min-age 0` if items are only protected by age)."
+                "Nothing eligible to clean (pass `--min-age 0` or `--include-opt-in` if items are guarded/opt-in)."
             );
         }
         return Ok(());
@@ -637,8 +606,7 @@ pub fn cmd_clean(cfg: &Config, args: CleanArgs) -> Result<()> {
                 failed: Vec::new(),
                 estimated_reclaimable_bytes: combined.reclaimable_bytes,
                 clone_synergy_bytes: synergy,
-                disk_available_before: volume_space(&crate::config::home_dir())
-                    .map(|v| v.available_bytes),
+                disk_available_before: volume_space(&home_dir()).map(|v| v.available_bytes),
                 disk_available_after: None,
                 disk_freed_delta: None,
             };
@@ -661,7 +629,7 @@ pub fn cmd_clean(cfg: &Config, args: CleanArgs) -> Result<()> {
             );
             for item in &selected {
                 println!(
-                    "  [{:<9}] {:>10}  {}",
+                    "  [{:<10}] {:>10}  {}",
                     item.category.label(),
                     if item.path.is_some() {
                         format_bytes(item.stats.reclaimable_bytes)
@@ -671,7 +639,12 @@ pub fn cmd_clean(cfg: &Config, args: CleanArgs) -> Result<()> {
                     item.label
                 );
             }
-            println!("\nPass `--apply` (or `--apply --yes` in scripts) to execute.");
+            if args.trash {
+                println!(
+                    "\nNote: Moving to Trash does not reclaim disk space until Trash is emptied."
+                );
+            }
+            println!("Pass `--apply` (or `--apply --yes` in scripts) to execute.");
         }
         return Ok(());
     }
@@ -699,7 +672,7 @@ pub fn cmd_clean(cfg: &Config, args: CleanArgs) -> Result<()> {
         );
         for item in &selected {
             println!(
-                "  [{:<9}] {:>10}  {}",
+                "  [{:<10}] {:>10}  {}",
                 item.category.label(),
                 if item.path.is_some() {
                     format_bytes(item.stats.reclaimable_bytes)
@@ -709,6 +682,9 @@ pub fn cmd_clean(cfg: &Config, args: CleanArgs) -> Result<()> {
                 item.label
             );
         }
+        if args.trash {
+            println!("Note: Moving to Trash frees disk space only after you empty Trash.");
+        }
         println!();
         if !prompt_confirm(&format!("Proceed to {verb}?"))? {
             println!("Aborted.");
@@ -716,7 +692,7 @@ pub fn cmd_clean(cfg: &Config, args: CleanArgs) -> Result<()> {
         }
     }
 
-    let home = crate::config::home_dir();
+    let home = home_dir();
     let before = volume_space(&home).map(|v| v.available_bytes);
 
     let pb = if show_progress {
@@ -745,12 +721,12 @@ pub fn cmd_clean(cfg: &Config, args: CleanArgs) -> Result<()> {
                 }
             }
         });
-        let res = execute_clean_batch(&selected, args.trash, Some(&tx));
+        let res = execute_clean_batch(&selected, cfg, args.trash, args.force, min_age, Some(&tx))?;
         let _ = observer.join();
         bar.finish_and_clear();
         res
     } else {
-        execute_clean_batch(&selected, args.trash, None)
+        execute_clean_batch(&selected, cfg, args.trash, args.force, min_age, None)?
     };
 
     let after = volume_space(&home).map(|v| v.available_bytes);
@@ -796,10 +772,6 @@ pub fn cmd_clean(cfg: &Config, args: CleanArgs) -> Result<()> {
             String::new()
         }
     );
-    println!(
-        "  Estimated reclaimed: {}",
-        format_bytes(outcome.estimated_reclaimable_bytes)
-    );
     if let (Some(b), Some(a), Some(d)) = (
         outcome.disk_available_before,
         outcome.disk_available_after,
@@ -842,11 +814,7 @@ struct FreedPathEntry {
 }
 
 pub fn cmd_freed(args: FreedArgs) -> Result<()> {
-    let expanded: Vec<PathBuf> = args
-        .paths
-        .iter()
-        .map(|p| crate::config::expand_tilde(p))
-        .collect();
+    let expanded: Vec<PathBuf> = args.paths.iter().map(|p| expand_tilde(p)).collect();
     for p in &expanded {
         if !p.exists() {
             bail!("path does not exist: {}", p.display());
@@ -940,7 +908,7 @@ pub fn cmd_snapshots(cfg: &Config, action: Option<SnapshotAction>) -> Result<()>
     match action.unwrap_or(SnapshotAction::List { json: false }) {
         SnapshotAction::List { json } => {
             let snaps = list_local_snapshots();
-            let items = crate::scanner::snapshots::discover_snapshot_items(cfg, &snaps);
+            let items = taroclean_core::scanner::snapshots::discover_snapshot_items(cfg, &snaps);
             let backup_paths: Vec<(String, PathBuf, Option<String>)> = items
                 .into_iter()
                 .filter_map(|it| Some((it.label, it.path?, it.hard_protection)))
@@ -949,7 +917,7 @@ pub fn cmd_snapshots(cfg: &Config, action: Option<SnapshotAction>) -> Result<()>
             if json {
                 #[derive(Serialize)]
                 struct SnapListOut {
-                    local_snapshots: Vec<crate::scanner::snapshots::LocalSnapshot>,
+                    local_snapshots: Vec<taroclean_core::scanner::snapshots::LocalSnapshot>,
                     host_backups: Vec<(String, PathBuf, Option<String>)>,
                 }
                 let out = SnapListOut {
@@ -1070,7 +1038,7 @@ struct TopEntry {
 
 pub fn cmd_top(args: TopArgs) -> Result<()> {
     let root = match args.path {
-        Some(p) => crate::config::expand_tilde(&p),
+        Some(p) => expand_tilde(&p),
         None => std::env::current_dir()?,
     };
     if !root.is_dir() {
@@ -1166,7 +1134,7 @@ pub fn cmd_config(cfg: &Config, action: Option<ConfigAction>) -> Result<()> {
             let cfg_path = updated.add_exclude(&path)?;
             println!(
                 "Pinned {} to exclude_paths in {}",
-                shorten_home(&crate::config::expand_tilde(&path)),
+                shorten_home(&expand_tilde(&path)),
                 cfg_path.display()
             );
             Ok(())

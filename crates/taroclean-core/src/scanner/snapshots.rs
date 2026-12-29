@@ -18,7 +18,6 @@ pub struct LocalSnapshot {
     pub source: String,
 }
 
-/// List macOS APFS / Time Machine local snapshots on `/` and `/System/Volumes/Data`.
 #[cfg(target_os = "macos")]
 pub fn list_local_snapshots() -> Vec<LocalSnapshot> {
     let mut results = Vec::new();
@@ -87,7 +86,6 @@ pub fn parse_tmutil_snapshot_line(line: &str) -> Option<String> {
     None
 }
 
-/// Delete a single macOS Time Machine local snapshot by timestamp (e.g. `2026-12-28-235959`).
 #[cfg(target_os = "macos")]
 pub fn delete_local_snapshot(timestamp: &str) -> Result<()> {
     let out = Command::new("/usr/bin/tmutil")
@@ -110,7 +108,6 @@ pub fn delete_local_snapshot(_timestamp: &str) -> Result<()> {
     bail!("APFS local snapshot deletion is only supported on macOS");
 }
 
-/// Ask macOS APFS to thin local snapshots on `/` by `purge_bytes` with urgency `urgency` (1..=4).
 #[cfg(target_os = "macos")]
 pub fn thin_local_snapshots(purge_bytes: u64, urgency: u8) -> Result<String> {
     let urgency = urgency.clamp(1, 4);
@@ -139,11 +136,8 @@ fn is_rotating_auto_backup(name: &str) -> bool {
     name.starts_with("auto-") && name.ends_with(".sqlite")
 }
 
-/// Discover local APFS snapshots + TaroBird host SQLite backups (`host/backups/*`).
-///
-/// Only rotating `auto-*.sqlite` backups are eligible for rotation (retaining the newest
-/// `cfg.keep_backups`). Manually named backups (e.g. `before-host-restart-*`) are always
-/// hard-protected so user-created recovery points are never auto-deleted.
+/// Discover local APFS snapshots (never auto-selected with files!) + TaroBird SQLite backups.
+/// Only `auto-*.sqlite` rotates; manually named backups are always hard-locked.
 pub fn discover_snapshot_items(
     cfg: &Config,
     local_snapshots: &[LocalSnapshot],
@@ -154,7 +148,9 @@ pub fn discover_snapshot_items(
         if snap.source == "tmutil" {
             items.push(DiscoveredItem {
                 category: Category::Snapshots,
-                label: format!("APFS local snapshot: {}", snap.name),
+                label: format!("APFS 本地快照: {}", snap.name),
+                consequence: "释放被本地快照锁住的已删空间；需单独确认，不与文件同批删除"
+                    .to_string(),
                 action: ActionKind::RemoveLocalSnapshot {
                     timestamp: snap.timestamp.clone(),
                     volume: snap.volume.clone(),
@@ -162,8 +158,9 @@ pub fn discover_snapshot_items(
                 path: None,
                 hard_protection: None,
                 skip_min_age: true,
-                default_selected: true,
-                note: Some("releases APFS blocks pinned by local snapshot".to_string()),
+                // Never bulk-selected alongside file deletions!
+                default_selected: false,
+                note: Some("单独操作以保留误删回滚退路".to_string()),
             });
         }
     }
@@ -205,7 +202,11 @@ pub fn discover_snapshot_items(
                 };
                 items.push(DiscoveredItem {
                     category: Category::Snapshots,
-                    label: format!("TaroBird auto-backup: {name}"),
+                    label: format!("TaroBird 自动数据库备份: {name}"),
+                    consequence: format!(
+                        "旧自动备份；最新 {} 份自动备份及手动备份均已保留",
+                        cfg.keep_backups
+                    ),
                     action: ActionKind::RemovePath { path: p.clone() },
                     path: Some(p),
                     hard_protection,
@@ -218,7 +219,8 @@ pub fn discover_snapshot_items(
             for (p, name) in manual_backups {
                 items.push(DiscoveredItem {
                     category: Category::Snapshots,
-                    label: format!("TaroBird manual backup: {name}"),
+                    label: format!("TaroBird 手动备份: {name}"),
+                    consequence: "手动恢复点，taroclean 永不自动删除".to_string(),
                     action: ActionKind::RemovePath { path: p.clone() },
                     path: Some(p),
                     hard_protection: Some("manual backup (never auto-deleted)".to_string()),

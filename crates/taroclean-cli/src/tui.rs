@@ -1,8 +1,3 @@
-use crate::apfs::{SpaceStats, VolumeSpace, volume_space};
-use crate::cleaner::{CleanProgressEvent, execute_clean_batch};
-use crate::config::Config;
-use crate::format::{format_age, format_bytes, format_bytes_signed, format_count, shorten_home};
-use crate::scanner::{Candidate, Category, ScanOptions, ScanReport, combine_candidates, run_scan};
 use anyhow::Result;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::execute;
@@ -23,6 +18,15 @@ use std::io;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
+use taroclean_core::apfs::{SpaceStats, VolumeSpace, volume_space};
+use taroclean_core::cleaner::{CleanProgressEvent, execute_clean_batch, validate_batch_isolation};
+use taroclean_core::config::{Config, home_dir};
+use taroclean_core::format::{
+    format_age, format_bytes, format_bytes_signed, format_count, shorten_home,
+};
+use taroclean_core::scanner::{
+    Candidate, Category, ScanOptions, ScanReport, combine_candidates, run_scan,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SortBy {
@@ -90,16 +94,11 @@ struct TuiApp {
     mode: AppMode,
     report: Option<ScanReport>,
     disk: Option<VolumeSpace>,
-    /// Selected candidate IDs
     selected_ids: HashSet<usize>,
-    /// Cached combined stats for current selection (recomputed whenever selection changes)
     sel_combined: SpaceStats,
     sel_synergy: u64,
-    /// Categories shown as tabs (1..=tab_categories.len())
     tab_categories: Vec<Category>,
-    /// Default threshold remembered for toggling `m` (>=100M <-> All sizes)
     default_min_size: u64,
-    /// Tab index: 0 = All, 1..=tab_categories.len()
     active_tab: usize,
     show_protected: bool,
     sort_by: SortBy,
@@ -113,7 +112,7 @@ struct TuiApp {
 impl TuiApp {
     fn new(cfg: Config, mut scan_opts: ScanOptions, use_trash: bool) -> Self {
         scan_opts.show_progress = false;
-        let disk = volume_space(&crate::config::home_dir());
+        let disk = volume_space(&home_dir());
         let tab_categories = scan_opts.categories.clone();
         let default_min_size = if scan_opts.min_size_bytes > 0 {
             scan_opts.min_size_bytes
@@ -161,10 +160,8 @@ impl TuiApp {
     }
 
     fn apply_report(&mut self, report: ScanReport) {
-        // Start with ZERO items pre-selected so the user always explicitly chooses
-        // what to clean (Space to toggle, 'a' to select safe items in current tab).
         self.selected_ids.clear();
-        self.disk = volume_space(&crate::config::home_dir());
+        self.disk = volume_space(&home_dir());
         self.report = Some(report);
         self.recompute_selection_stats();
         self.table_state.select(Some(0));
@@ -310,8 +307,6 @@ impl TuiApp {
         self.recompute_selection_stats();
     }
 
-    /// Explicitly unlock a soft-guarded item (e.g. recent cache or in-progress repo target).
-    /// NEVER unlocks hard locks (active process, OWNER-HOLD, unpushed git, manual backups).
     fn unlock_current_soft(&mut self) {
         let visible = self.visible_candidates();
         let Some(idx) = self.table_state.selected() else {
@@ -336,12 +331,12 @@ impl TuiApp {
             && let Some(item) = rep.candidates.iter_mut().find(|c| c.id == id)
         {
             item.protected_reason = None;
+            item.skip_min_age = true;
             item.note = Some("soft guard manually unlocked by user".to_string());
         }
         self.set_toast("Unlocked soft guard for this item — press Space to select if desired");
     }
 
-    /// Permanently pin/exclude the highlighted item's path in `~/.config/taroclean/config.toml`.
     fn pin_exclude_current(&mut self) {
         let visible = self.visible_candidates();
         let Some(idx) = self.table_state.selected() else {
@@ -381,7 +376,7 @@ impl TuiApp {
         let ids: Vec<usize> = self
             .visible_candidates()
             .into_iter()
-            .filter(|c| c.is_cleanable())
+            .filter(|c| c.is_cleanable() && (!enable || c.default_selected))
             .map(|c| c.id)
             .collect();
         let count = ids.len();
@@ -394,7 +389,7 @@ impl TuiApp {
         }
         self.recompute_selection_stats();
         self.set_toast(if enable {
-            format!("Selected {count} cleanable item(s) in current view")
+            format!("Selected {count} safe item(s) in current view")
         } else {
             format!("Deselected {count} item(s) in current view")
         });
@@ -413,14 +408,22 @@ impl TuiApp {
             self.mode = AppMode::Browse;
             return;
         }
+        if let Err(err) = validate_batch_isolation(&chosen) {
+            self.set_toast(err.to_string());
+            self.mode = AppMode::Browse;
+            return;
+        }
         let total = chosen.len();
         let estimated_bytes = self.sel_combined.reclaimable_bytes;
         let use_trash = self.use_trash;
-        let before_avail = volume_space(&crate::config::home_dir()).map(|v| v.available_bytes);
+        let cfg = self.cfg.clone();
+        let ignore_age = self.scan_opts.ignore_age;
+        let min_age = self.scan_opts.min_age;
+        let before_avail = volume_space(&home_dir()).map(|v| v.available_bytes);
 
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
-            execute_clean_batch(&chosen, use_trash, Some(&tx));
+            let _ = execute_clean_batch(&chosen, &cfg, use_trash, ignore_age, min_age, Some(&tx));
         });
 
         self.mode = AppMode::Cleaning {
@@ -430,7 +433,7 @@ impl TuiApp {
             succeeded: 0,
             skipped: 0,
             failed: 0,
-            current_label: "Preparing TOCTOU safety verification...".to_string(),
+            current_label: "Preparing per-item TOCTOU safety verification...".to_string(),
             before_avail,
             estimated_bytes,
             tick: 0,
@@ -475,7 +478,6 @@ impl TuiApp {
                         CleanProgressEvent::ItemDone {
                             succeeded: ok,
                             skipped: sk,
-                            ..
                         } => {
                             *done += 1;
                             if ok {
@@ -491,8 +493,7 @@ impl TuiApp {
                             skipped: sk,
                             failed_list,
                         } => {
-                            let after_avail =
-                                volume_space(&crate::config::home_dir()).map(|v| v.available_bytes);
+                            let after_avail = volume_space(&home_dir()).map(|v| v.available_bytes);
                             next_summary = Some(AppMode::Summary {
                                 total: *total,
                                 succeeded: ok,
@@ -514,7 +515,7 @@ impl TuiApp {
             self.apply_report(rep);
         }
         if let Some(summary) = next_summary {
-            self.disk = volume_space(&crate::config::home_dir());
+            self.disk = volume_space(&home_dir());
             self.mode = summary;
         }
     }
@@ -531,9 +532,7 @@ impl TuiApp {
                     self.should_quit = true;
                 }
             }
-            AppMode::Cleaning { .. } => {
-                // Do not interrupt mid-deletion batch on stray keypresses.
-            }
+            AppMode::Cleaning { .. } => {}
             AppMode::Summary { .. } => match code {
                 KeyCode::Char('r') => self.start_scan(),
                 KeyCode::Char('q') | KeyCode::Enter | KeyCode::Esc => {
@@ -602,7 +601,7 @@ impl TuiApp {
                         self.active_tab = (self.active_tab + tab_count - 1) % tab_count;
                         self.clamp_cursor();
                     }
-                    KeyCode::Char(d @ '1'..='8') => {
+                    KeyCode::Char(d @ '1'..='9') => {
                         let idx = (d as u8 - b'1') as usize;
                         if idx < tab_count {
                             self.active_tab = idx;
@@ -616,24 +615,13 @@ impl TuiApp {
                     KeyCode::Char('p') => {
                         self.show_protected = !self.show_protected;
                         self.clamp_cursor();
-                        self.set_toast(if self.show_protected {
-                            "Showing protected items"
-                        } else {
-                            "Hiding protected items"
-                        });
                     }
                     KeyCode::Char('s') => {
                         self.sort_by = self.sort_by.next();
                         self.clamp_cursor();
-                        self.set_toast(format!("Sorted by {}", self.sort_by.label()));
                     }
                     KeyCode::Char('t') => {
                         self.use_trash = !self.use_trash;
-                        self.set_toast(if self.use_trash {
-                            "Delete mode: Move to macOS Trash"
-                        } else {
-                            "Delete mode: Permanent Delete"
-                        });
                     }
                     KeyCode::Char('/') => {
                         self.search_active = true;
@@ -641,13 +629,8 @@ impl TuiApp {
                     KeyCode::Char('m') => {
                         if self.scan_opts.min_size_bytes > 0 {
                             self.scan_opts.min_size_bytes = 0;
-                            self.set_toast("Showing all sizes (rescanning...)");
                         } else {
                             self.scan_opts.min_size_bytes = self.default_min_size;
-                            self.set_toast(format!(
-                                "Focusing on large items >= {} (rescanning...)",
-                                format_bytes(self.default_min_size)
-                            ));
                         }
                         self.start_scan();
                     }
@@ -669,7 +652,6 @@ impl TuiApp {
 }
 
 pub fn run_tui(cfg: Config, scan_opts: ScanOptions, use_trash: bool) -> Result<()> {
-    // Install panic hook to always restore terminal state cleanly.
     let orig_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let _ = disable_raw_mode();
@@ -710,14 +692,13 @@ pub fn run_tui(cfg: Config, scan_opts: ScanOptions, use_trash: bool) -> Result<(
 
 fn draw_ui(f: &mut Frame, app: &mut TuiApp) {
     let area = f.area();
-
     let outer = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(4), // Header + disk gauge
-            Constraint::Length(3), // Category tabs
-            Constraint::Min(10),   // Main table + inspector
-            Constraint::Length(2), // Footer / status
+            Constraint::Length(4),
+            Constraint::Length(3),
+            Constraint::Min(10),
+            Constraint::Length(2),
         ])
         .split(area);
 
@@ -732,7 +713,6 @@ fn draw_ui(f: &mut Frame, app: &mut TuiApp) {
 
     draw_footer(f, app, outer[3]);
 
-    // Overlays
     match &app.mode {
         AppMode::Confirm => draw_confirm_modal(f, app, area),
         AppMode::Cleaning {
@@ -802,10 +782,9 @@ fn draw_header(f: &mut Frame, app: &TuiApp, area: Rect) {
 
     let cols = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Min(30), Constraint::Length(38)])
+        .constraints([Constraint::Min(30), Constraint::Length(34)])
         .split(inner);
 
-    // Left: Disk gauge with live projected free space after cleanup
     if let Some(vs) = app.disk {
         let total = vs.total_bytes.max(1);
         let projected_used = vs
@@ -815,7 +794,7 @@ fn draw_header(f: &mut Frame, app: &TuiApp, area: Rect) {
         let pct = (vs.used_bytes as f64 / total as f64) * 100.0;
         let label = if app.sel_combined.reclaimable_bytes > 0 {
             format!(
-                "Disk {:.1}% used · {} free -> {} after clean (+{})",
+                "Disk {:.1}% used · {} free -> {} (+{})",
                 pct,
                 format_bytes(vs.available_bytes),
                 format_bytes(
@@ -832,24 +811,16 @@ fn draw_header(f: &mut Frame, app: &TuiApp, area: Rect) {
                 format_bytes(vs.total_bytes),
             )
         };
-        let gauge_color = if pct > 90.0 {
-            Color::Red
-        } else if pct > 75.0 {
-            Color::Yellow
-        } else {
-            Color::Cyan
-        };
         let gauge = Gauge::default()
             .ratio(ratio)
             .label(Span::styled(
                 label,
                 Style::default().add_modifier(Modifier::BOLD),
             ))
-            .gauge_style(Style::default().fg(gauge_color).bg(Color::Rgb(35, 39, 46)));
+            .gauge_style(Style::default().fg(Color::Cyan).bg(Color::Rgb(35, 39, 46)));
         f.render_widget(gauge, cols[0]);
     }
 
-    // Right: Live status pills (mode + snapshots + builders)
     let mut badges: Vec<Span> = Vec::new();
     if app.use_trash {
         badges.push(Span::styled(
@@ -868,35 +839,26 @@ fn draw_header(f: &mut Frame, app: &TuiApp, area: Rect) {
                 .add_modifier(Modifier::BOLD),
         ));
     }
-    if let Some(rep) = &app.report {
-        if !rep.local_snapshots.is_empty() {
-            badges.push(Span::raw(" "));
-            badges.push(Span::styled(
-                format!(" {} SNAP ", rep.local_snapshots.len()),
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::Magenta)
-                    .add_modifier(Modifier::BOLD),
-            ));
-        }
-        if !rep.active_builders.is_empty() {
-            badges.push(Span::raw(" "));
-            badges.push(Span::styled(
-                format!(" {} BUILDER ", rep.active_builders.len()),
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::LightRed)
-                    .add_modifier(Modifier::BOLD),
-            ));
-        }
+    if let Some(rep) = &app.report
+        && !rep.active_builders.is_empty()
+    {
+        badges.push(Span::raw(" "));
+        badges.push(Span::styled(
+            format!(" {} ACTIVE ", rep.active_builders.len()),
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::LightRed)
+                .add_modifier(Modifier::BOLD),
+        ));
     }
-    let pill_bar = Paragraph::new(Line::from(badges)).alignment(Alignment::Right);
-    f.render_widget(pill_bar, cols[1]);
+    f.render_widget(
+        Paragraph::new(Line::from(badges)).alignment(Alignment::Right),
+        cols[1],
+    );
 }
 
 fn draw_tabs(f: &mut Frame, app: &TuiApp, area: Rect) {
     let mut titles: Vec<Line> = Vec::with_capacity(app.tab_categories.len() + 1);
-
     let all_count = app.report.as_ref().map_or(0, |r| r.candidates.len());
     titles.push(Line::from(format!("1:All ({all_count})")));
 
@@ -933,13 +895,8 @@ fn draw_tabs(f: &mut Frame, app: &TuiApp, area: Rect) {
                 .border_style(Style::default().fg(Color::DarkGray))
                 .title(Span::styled(
                     format!(
-                        " Categories · Min: {size_badge}{omitted} · Sort: {} · Protected: {} ",
-                        app.sort_by.label(),
-                        if app.show_protected {
-                            "Shown"
-                        } else {
-                            "Hidden"
-                        }
+                        " Categories · Min: {size_badge}{omitted} · Sort: {} ",
+                        app.sort_by.label()
                     ),
                     Style::default().fg(Color::Gray),
                 )),
@@ -975,23 +932,25 @@ fn draw_scanning_body(f: &mut Frame, area: Rect, started: Instant, tick: usize) 
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                "Scanning TaroBird & developer storage with native APFS clone accounting...",
+                "Scanning with APFS clone accounting & single-pass safety audit...",
                 Style::default().add_modifier(Modifier::BOLD),
             ),
         ]),
         Line::from(""),
         Line::from(Span::styled(
             format!(
-                "Checking active processes (ps + lsof), nested git repos, OWNER-HOLD receipts, and APFS extents ({elapsed:.1}s)"
+                "Checking mountpoints, deep git repos, secrets, release artifacts, and open files ({elapsed:.1}s)"
             ),
             Style::default().fg(Color::DarkGray),
         )),
     ];
-    let p = Paragraph::new(text)
-        .block(block)
-        .alignment(Alignment::Center)
-        .wrap(Wrap { trim: true });
-    f.render_widget(p, area);
+    f.render_widget(
+        Paragraph::new(text)
+            .block(block)
+            .alignment(Alignment::Center)
+            .wrap(Wrap { trim: true }),
+        area,
+    );
 }
 
 fn draw_main_body(f: &mut Frame, app: &mut TuiApp, area: Rect) {
@@ -1008,7 +967,6 @@ fn draw_main_body(f: &mut Frame, app: &mut TuiApp, area: Rect) {
             .split(area)
     };
 
-    // Left: optional search bar + items table
     let left_area = body_chunks[0];
     let (search_area, table_area) = if app.search_active || !app.search_query.is_empty() {
         let parts = Layout::default()
@@ -1029,11 +987,6 @@ fn draw_main_body(f: &mut Frame, app: &mut TuiApp, area: Rect) {
         let prompt = Paragraph::new(Line::from(vec![
             Span::styled("/ ", Style::default().fg(Color::Cyan)),
             Span::raw(&app.search_query),
-            if app.search_active {
-                Span::styled("▌", Style::default().fg(Color::Cyan))
-            } else {
-                Span::raw("")
-            },
         ]))
         .block(
             Block::default()
@@ -1106,7 +1059,7 @@ fn draw_main_body(f: &mut Frame, app: &mut TuiApp, area: Rect) {
                 } else {
                     ("GUARDED", Style::default().fg(Color::Yellow))
                 }
-            } else if c.category.is_opt_in() || !c.default_selected {
+            } else if !c.default_selected {
                 ("OPT-IN", Style::default().fg(Color::Cyan))
             } else {
                 ("SAFE", Style::default().fg(Color::Green))
@@ -1146,7 +1099,7 @@ fn draw_main_body(f: &mut Frame, app: &mut TuiApp, area: Rect) {
 
     let widths = [
         Constraint::Length(4),
-        Constraint::Length(9),
+        Constraint::Length(10),
         Constraint::Length(11),
         Constraint::Length(10),
         Constraint::Length(5),
@@ -1193,14 +1146,13 @@ fn draw_main_body(f: &mut Frame, app: &mut TuiApp, area: Rect) {
 fn draw_sidebar(f: &mut Frame, app: &TuiApp, highlighted: Option<&Candidate>, area: Rect) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(11), Constraint::Min(8)])
+        .constraints([Constraint::Length(10), Constraint::Min(8)])
         .split(area);
 
-    // Top Card: Live Selection Summary
     let cleanable_total = app.report.as_ref().map_or(0, |r| {
         r.candidates.iter().filter(|c| c.is_cleanable()).count()
     });
-    let mut summary_lines = vec![
+    let summary_lines = vec![
         Line::from(vec![
             Span::styled("Selected:    ", Style::default().fg(Color::DarkGray)),
             Span::styled(
@@ -1226,78 +1178,50 @@ fn draw_sidebar(f: &mut Frame, app: &TuiApp, highlighted: Option<&Candidate>, ar
             )),
         ]),
         Line::from(vec![
-            Span::styled("Shared:      ", Style::default().fg(Color::DarkGray)),
+            Span::styled("APFS Bonus:  ", Style::default().fg(Color::Cyan)),
             Span::styled(
-                format_bytes(app.sel_combined.shared_bytes),
-                Style::default().fg(if app.sel_combined.shared_bytes > 0 {
-                    Color::Yellow
+                if app.sel_synergy > 0 {
+                    format!("+{} clone synergy", format_bytes(app.sel_synergy))
                 } else {
-                    Color::DarkGray
-                }),
+                    "0 B".to_string()
+                },
+                Style::default().fg(Color::Cyan),
             ),
+        ]),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("Action:      ", Style::default().fg(Color::DarkGray)),
+            if app.use_trash {
+                Span::styled("Move to Trash (t)", Style::default().fg(Color::Cyan))
+            } else {
+                Span::styled("Permanent Delete (t)", Style::default().fg(Color::Yellow))
+            },
         ]),
     ];
 
-    if app.sel_synergy > 0 {
-        summary_lines.push(Line::from(vec![
-            Span::styled("APFS Bonus:  ", Style::default().fg(Color::Cyan)),
-            Span::styled(
-                format!("+{} clone synergy", format_bytes(app.sel_synergy)),
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ]));
-    } else {
-        summary_lines.push(Line::from(vec![
-            Span::styled("APFS Bonus:  ", Style::default().fg(Color::DarkGray)),
-            Span::styled("0 B", Style::default().fg(Color::DarkGray)),
-        ]));
-    }
-
-    summary_lines.push(Line::from(""));
-    summary_lines.push(Line::from(vec![
-        Span::styled("Action:      ", Style::default().fg(Color::DarkGray)),
-        if app.use_trash {
-            Span::styled(
-                "Move to macOS Trash (t)",
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
+    f.render_widget(
+        Paragraph::new(summary_lines)
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_type(BorderType::Rounded)
+                    .border_style(Style::default().fg(Color::Cyan))
+                    .padding(Padding::horizontal(1))
+                    .title(" Selection Summary "),
             )
-        } else {
-            Span::styled(
-                "Permanent Delete (t)",
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD),
-            )
-        },
-    ]));
+            .wrap(Wrap { trim: true }),
+        chunks[0],
+    );
 
-    let summary = Paragraph::new(summary_lines)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(Color::Cyan))
-                .padding(Padding::horizontal(1))
-                .title(Span::styled(
-                    " Selection Summary ",
-                    Style::default()
-                        .fg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD),
-                )),
-        )
-        .wrap(Wrap { trim: true });
-    f.render_widget(summary, chunks[0]);
-
-    // Bottom Card: Inspector for highlighted item
     let mut detail_lines: Vec<Line> = Vec::new();
     if let Some(c) = highlighted {
         detail_lines.push(Line::from(Span::styled(
             c.label.clone(),
             Style::default().add_modifier(Modifier::BOLD),
+        )));
+        detail_lines.push(Line::from(Span::styled(
+            c.consequence.clone(),
+            Style::default().fg(Color::Gray),
         )));
         detail_lines.push(Line::from(""));
 
@@ -1307,43 +1231,15 @@ fn draw_sidebar(f: &mut Frame, app: &TuiApp, highlighted: Option<&Candidate>, ar
                 Span::styled(shorten_home(p), Style::default().fg(Color::Gray)),
             ]));
         }
-
-        detail_lines.push(Line::from(vec![
-            Span::styled("Category: ", Style::default().fg(Color::DarkGray)),
-            Span::raw(format!(
-                "{} ({})",
-                c.category.short_title(),
-                c.category.description()
-            )),
-        ]));
-
-        if c.path.is_some() {
+        if let Some(secs) = c.age_secs {
             detail_lines.push(Line::from(vec![
-                Span::styled("Files:    ", Style::default().fg(Color::DarkGray)),
-                Span::raw(format_count(c.stats.file_count)),
+                Span::styled("Age:  ", Style::default().fg(Color::DarkGray)),
+                Span::raw(format!(
+                    "{} ago (max mtime/ctime)",
+                    format_age(Duration::from_secs(secs))
+                )),
             ]));
-            detail_lines.push(Line::from(vec![
-                Span::styled("Shared:   ", Style::default().fg(Color::DarkGray)),
-                Span::styled(
-                    format_bytes(c.stats.shared_bytes),
-                    Style::default().fg(if c.stats.shared_bytes > 0 {
-                        Color::Yellow
-                    } else {
-                        Color::Gray
-                    }),
-                ),
-            ]));
-            if let Some(secs) = c.age_secs {
-                detail_lines.push(Line::from(vec![
-                    Span::styled("Last Mod: ", Style::default().fg(Color::DarkGray)),
-                    Span::raw(format!(
-                        "{} ago (deepest file)",
-                        format_age(Duration::from_secs(secs))
-                    )),
-                ]));
-            }
         }
-
         detail_lines.push(Line::from(""));
         if let Some(reason) = &c.protected_reason {
             let (tag, color) = if c.hard_protected {
@@ -1355,51 +1251,27 @@ fn draw_sidebar(f: &mut Frame, app: &TuiApp, highlighted: Option<&Candidate>, ar
                 Span::styled(tag, Style::default().fg(color).add_modifier(Modifier::BOLD)),
                 Span::styled(reason.clone(), Style::default().fg(color)),
             ]));
-            if !c.hard_protected {
-                detail_lines.push(Line::from(Span::styled(
-                    "Press 'u' to unlock this item, or 'x' to permanently pin/exclude it.",
-                    Style::default().fg(Color::DarkGray),
-                )));
-            }
         } else {
-            detail_lines.push(Line::from(vec![
-                Span::styled(
-                    "SAFETY: ",
-                    Style::default()
-                        .fg(Color::Green)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    "Verified cleanable (press 'x' to pin/exclude forever)",
-                    Style::default().fg(Color::Green),
-                ),
-            ]));
+            detail_lines.push(Line::from(Span::styled(
+                "SAFE: TOCTOU re-verified before delete ('x' to pin forever)",
+                Style::default().fg(Color::Green),
+            )));
         }
-
-        if let Some(note) = &c.note {
-            detail_lines.push(Line::from(vec![
-                Span::styled("Note:   ", Style::default().fg(Color::Cyan)),
-                Span::styled(note.clone(), Style::default().fg(Color::Cyan)),
-            ]));
-        }
-    } else {
-        detail_lines.push(Line::from(Span::styled(
-            "No items in current filter.",
-            Style::default().fg(Color::DarkGray),
-        )));
     }
 
-    let inspector = Paragraph::new(detail_lines)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(Color::DarkGray))
-                .padding(Padding::horizontal(1))
-                .title(" Safety & APFS Inspector "),
-        )
-        .wrap(Wrap { trim: true });
-    f.render_widget(inspector, chunks[1]);
+    f.render_widget(
+        Paragraph::new(detail_lines)
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_type(BorderType::Rounded)
+                    .border_style(Style::default().fg(Color::DarkGray))
+                    .padding(Padding::horizontal(1))
+                    .title(" Safety & APFS Inspector "),
+            )
+            .wrap(Wrap { trim: true }),
+        chunks[1],
+    );
 }
 
 fn draw_footer(f: &mut Frame, app: &TuiApp, area: Rect) {
@@ -1409,16 +1281,13 @@ fn draw_footer(f: &mut Frame, app: &TuiApp, area: Rect) {
         .split(area);
 
     if let Some((msg, _)) = &app.toast {
-        let toast = Paragraph::new(Line::from(vec![
-            Span::styled(
-                " ● ",
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(msg.clone(), Style::default().fg(Color::Yellow)),
-        ]));
-        f.render_widget(toast, rows[0]);
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                format!(" ● {msg}"),
+                Style::default().fg(Color::Yellow),
+            ))),
+            rows[0],
+        );
     }
 
     let key = |k: &'static str, d: &'static str| -> Vec<Span<'static>> {
@@ -1438,16 +1307,14 @@ fn draw_footer(f: &mut Frame, app: &TuiApp, area: Rect) {
     spans.extend(key("↑↓", "Move"));
     spans.extend(key("Space", "Toggle"));
     spans.extend(key("Tab", "Cat"));
-    spans.extend(key("a/n", "All/None"));
-    spans.extend(key("x", "Pin/Exclude"));
+    spans.extend(key("x", "Pin"));
     spans.extend(key("m", "MinSize"));
     spans.extend(key("/", "Filter"));
     spans.extend(key("t", "Trash/Rm"));
     spans.extend(key("Enter", "Clean"));
     spans.extend(key("q", "Quit"));
 
-    let bar = Paragraph::new(Line::from(spans));
-    f.render_widget(bar, rows[1]);
+    f.render_widget(Paragraph::new(Line::from(spans)), rows[1]);
 }
 
 fn centered_rect(percent_x: u16, height: u16, r: Rect) -> Rect {
@@ -1477,7 +1344,10 @@ fn draw_confirm_modal(f: &mut Frame, app: &TuiApp, area: Rect) {
     f.render_widget(Clear, popup);
 
     let (action_title, action_color) = if app.use_trash {
-        ("Move to macOS Trash", Color::Cyan)
+        (
+            "Move to macOS Trash (empty Trash to free space)",
+            Color::Cyan,
+        )
     } else {
         ("PERMANENTLY DELETE", Color::Red)
     };
@@ -1491,65 +1361,30 @@ fn draw_confirm_modal(f: &mut Frame, app: &TuiApp, area: Rect) {
                     .fg(action_color)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(
-                "  (press 't' to switch)",
-                Style::default().fg(Color::DarkGray),
-            ),
         ]),
         Line::from(vec![
-            Span::raw("Items:      "),
+            Span::raw("Summary:    "),
             Span::styled(
-                format!("{} selected", selected_items.len()),
-                Style::default().add_modifier(Modifier::BOLD),
-            ),
-        ]),
-        Line::from(vec![
-            Span::raw("Reclaimed:  "),
-            Span::styled(
-                format_bytes(app.sel_combined.reclaimable_bytes),
+                format!(
+                    "{} item(s), reclaim {}",
+                    selected_items.len(),
+                    format_bytes(app.sel_combined.reclaimable_bytes)
+                ),
                 Style::default()
                     .fg(Color::Green)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::raw(format!(
-                "  (apparent {})",
-                format_bytes(app.sel_combined.apparent_bytes)
-            )),
         ]),
+        Line::from(""),
     ];
 
-    if app.sel_synergy > 0 {
-        lines.push(Line::from(vec![
-            Span::raw("APFS Bonus: "),
-            Span::styled(
-                format!(
-                    "+{} freed by deleting clone siblings together",
-                    format_bytes(app.sel_synergy)
-                ),
-                Style::default().fg(Color::Cyan),
-            ),
-        ]));
-    }
-
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        "Targets to be removed:",
-        Style::default().add_modifier(Modifier::BOLD),
-    )));
     for item in selected_items.iter().take(preview_count) {
-        let sz = if item.path.is_some() {
-            format!("{:>9}", format_bytes(item.stats.reclaimable_bytes))
-        } else {
-            format!("{:>9}", "action")
-        };
-        lines.push(Line::from(vec![
-            Span::styled(format!("  {sz}  "), Style::default().fg(Color::Green)),
-            Span::styled(
-                format!("[{}] ", item.category.label()),
-                Style::default().fg(Color::DarkGray),
-            ),
-            Span::raw(item.label.clone()),
-        ]));
+        lines.push(Line::from(format!(
+            "  {:>9}  [{}] {}",
+            format_bytes(item.stats.reclaimable_bytes),
+            item.category.label(),
+            item.label
+        )));
     }
     if selected_items.len() > preview_count {
         lines.push(Line::from(Span::styled(
@@ -1562,14 +1397,9 @@ fn draw_confirm_modal(f: &mut Frame, app: &TuiApp, area: Rect) {
     }
 
     lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        "Each path is TOCTOU re-verified (inode, OWNER-HOLD, active process) right before removal.",
-        Style::default().fg(Color::DarkGray),
-    )));
-    lines.push(Line::from(""));
     lines.push(Line::from(vec![
         Span::styled(
-            " [ y ] Confirm Clean ",
+            " [ y ] Confirm ",
             Style::default()
                 .fg(Color::Black)
                 .bg(action_color)
@@ -1592,12 +1422,7 @@ fn draw_confirm_modal(f: &mut Frame, app: &TuiApp, area: Rect) {
                 .border_type(BorderType::Double)
                 .border_style(Style::default().fg(action_color))
                 .padding(Padding::uniform(1))
-                .title(Span::styled(
-                    " Confirm Cleanup ",
-                    Style::default()
-                        .fg(action_color)
-                        .add_modifier(Modifier::BOLD),
-                )),
+                .title(" Confirm Cleanup "),
         )
         .wrap(Wrap { trim: true });
     f.render_widget(modal, popup);
@@ -1643,33 +1468,18 @@ fn draw_cleaning_modal(
     } else {
         1.0
     };
-    let gauge = Gauge::default()
-        .ratio(ratio)
-        .label(format!("{done} / {total}"))
-        .gauge_style(Style::default().fg(Color::Green).bg(Color::Rgb(35, 39, 46)));
-    f.render_widget(gauge, chunks[0]);
-
     f.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            current_label,
-            Style::default().fg(Color::Gray),
-        )))
-        .wrap(Wrap { trim: true }),
-        chunks[1],
+        Gauge::default()
+            .ratio(ratio)
+            .label(format!("{done} / {total}"))
+            .gauge_style(Style::default().fg(Color::Green).bg(Color::Rgb(35, 39, 46))),
+        chunks[0],
     );
-
+    f.render_widget(Paragraph::new(current_label), chunks[1]);
     f.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(
-                format!("Cleaned: {succeeded}  "),
-                Style::default().fg(Color::Green),
-            ),
-            Span::styled(
-                format!("Skipped: {skipped}  "),
-                Style::default().fg(Color::Yellow),
-            ),
-            Span::styled(format!("Failed: {failed}"), Style::default().fg(Color::Red)),
-        ])),
+        Paragraph::new(format!(
+            "Cleaned: {succeeded}  Skipped: {skipped}  Failed: {failed}"
+        )),
         chunks[2],
     );
 }
@@ -1691,173 +1501,93 @@ fn draw_summary_modal(
     f.render_widget(Clear, popup);
 
     let mut lines = vec![
-        Line::from(vec![
-            Span::raw("Completed: "),
-            Span::styled(
-                format!("{succeeded} / {total} cleaned"),
-                Style::default()
-                    .fg(Color::Green)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            if skipped > 0 {
-                Span::styled(
-                    format!("  ({skipped} safely skipped by TOCTOU guard)"),
-                    Style::default().fg(Color::Yellow),
-                )
-            } else {
-                Span::raw("")
-            },
-        ]),
-        Line::from(vec![
-            Span::raw("Estimated: "),
-            Span::styled(
-                format_bytes(estimated_bytes),
-                Style::default()
-                    .fg(Color::Green)
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ]),
+        Line::from(format!(
+            "Completed: {succeeded}/{total} cleaned ({skipped} skipped)"
+        )),
+        Line::from(format!("Estimated: {}", format_bytes(estimated_bytes))),
     ];
-
     if let (Some(b), Some(a)) = (before_avail, after_avail) {
-        let delta = a as i128 - b as i128;
-        lines.push(Line::from(vec![
-            Span::raw("Disk Free: "),
-            Span::raw(format!("{} -> {}  (", format_bytes(b), format_bytes(a))),
-            Span::styled(
-                format_bytes_signed(delta),
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw(")"),
-        ]));
-    }
-
-    if !failed.is_empty() {
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            format!("{} item(s) had errors:", failed.len()),
-            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        lines.push(Line::from(format!(
+            "Disk Free: {} -> {} ({})",
+            format_bytes(b),
+            format_bytes(a),
+            format_bytes_signed(a as i128 - b as i128)
         )));
-        for (lbl, err) in failed.iter().take(5) {
-            lines.push(Line::from(Span::styled(
-                format!("  - {lbl}: {err}"),
-                Style::default().fg(Color::Red),
-            )));
-        }
     }
-
+    for (lbl, err) in failed.iter().take(5) {
+        lines.push(Line::from(Span::styled(
+            format!("  - {lbl}: {err}"),
+            Style::default().fg(Color::Yellow),
+        )));
+    }
     lines.push(Line::from(""));
-    lines.push(Line::from(vec![
-        Span::styled(
-            " [ r ] Rescan ",
-            Style::default()
-                .fg(Color::Black)
-                .bg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw("   "),
-        Span::styled(
-            " [ Enter / q ] Exit ",
-            Style::default()
-                .fg(Color::Black)
-                .bg(Color::Green)
-                .add_modifier(Modifier::BOLD),
-        ),
-    ]));
+    lines.push(Line::from(" [ r ] Rescan    [ Enter / q ] Exit "));
 
-    let modal = Paragraph::new(lines)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_type(BorderType::Double)
-                .border_style(Style::default().fg(Color::Green))
-                .padding(Padding::uniform(1))
-                .title(Span::styled(
-                    " Cleanup Complete ",
-                    Style::default()
-                        .fg(Color::Green)
-                        .add_modifier(Modifier::BOLD),
-                )),
-        )
-        .wrap(Wrap { trim: true });
-    f.render_widget(modal, popup);
+    f.render_widget(
+        Paragraph::new(lines)
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_type(BorderType::Double)
+                    .border_style(Style::default().fg(Color::Green))
+                    .padding(Padding::uniform(1))
+                    .title(" Cleanup Complete "),
+            )
+            .wrap(Wrap { trim: true }),
+        popup,
+    );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::apfs::SpaceAccumulator;
-    use crate::scanner::ActionKind;
     use ratatui::backend::TestBackend;
-    use std::path::PathBuf;
-
-    fn sample_report() -> ScanReport {
-        ScanReport {
-            candidates: vec![
-                Candidate {
-                    id: 1,
-                    category: Category::Builds,
-                    label: "Rust target: ~/work/demo/target".to_string(),
-                    action: ActionKind::RemovePath {
-                        path: PathBuf::from("/tmp/demo/target"),
-                    },
-                    path: Some(PathBuf::from("/tmp/demo/target")),
-                    stats: SpaceStats {
-                        apparent_bytes: 2 * 1024 * 1024 * 1024,
-                        reclaimable_bytes: 1536 * 1024 * 1024,
-                        shared_bytes: 512 * 1024 * 1024,
-                        file_count: 1200,
-                        read_errors: 0,
-                        newest_mtime_secs: None,
-                    },
-                    age_secs: Some(172_800),
-                    protected_reason: None,
-                    hard_protected: false,
-                    default_selected: true,
-                    note: None,
-                    identity: None,
-                    accumulator: SpaceAccumulator::new(),
-                },
-                Candidate {
-                    id: 2,
-                    category: Category::Scratch,
-                    label: "Scratch sandbox: ~/dev-cache/wip.noindex".to_string(),
-                    action: ActionKind::RemovePath {
-                        path: PathBuf::from("/tmp/wip.noindex"),
-                    },
-                    path: Some(PathBuf::from("/tmp/wip.noindex")),
-                    stats: SpaceStats {
-                        apparent_bytes: 500 * 1024 * 1024,
-                        reclaimable_bytes: 500 * 1024 * 1024,
-                        shared_bytes: 0,
-                        file_count: 80,
-                        read_errors: 0,
-                        newest_mtime_secs: None,
-                    },
-                    age_secs: Some(86_400),
-                    protected_reason: Some("1 active git worktree(s)".to_string()),
-                    hard_protected: true,
-                    default_selected: false,
-                    note: None,
-                    identity: None,
-                    accumulator: SpaceAccumulator::new(),
-                },
-            ],
-            combined_cleanable: SpaceStats::default(),
-            sum_individual_cleanable_reclaimable: 0,
-            clone_synergy_bytes: 0,
-            skipped_small_count: 5,
-            skipped_small_bytes: 4 * 1024 * 1024,
-            min_size_bytes: 100 * 1024 * 1024,
-            local_snapshots: Vec::new(),
-            active_builders: Vec::new(),
-        }
-    }
+    use taroclean_core::apfs::{SpaceAccumulator, TreeFacts};
+    use taroclean_core::scanner::ActionKind;
 
     #[test]
     fn tui_starts_with_zero_selected_and_renders_wide_and_narrow() {
+        let rep = ScanReport {
+            candidates: vec![Candidate {
+                id: 1,
+                category: Category::Builds,
+                label: "Rust target: ~/work/demo/target".to_string(),
+                consequence: "rebuilt on next cargo build".to_string(),
+                action: ActionKind::RemovePath {
+                    path: std::path::PathBuf::from("/tmp/demo/target"),
+                },
+                path: Some(std::path::PathBuf::from("/tmp/demo/target")),
+                stats: SpaceStats {
+                    apparent_bytes: 2 * 1024 * 1024 * 1024,
+                    reclaimable_bytes: 1536 * 1024 * 1024,
+                    shared_bytes: 512 * 1024 * 1024,
+                    file_count: 1200,
+                    read_errors: 0,
+                    newest_activity_secs: None,
+                },
+                age_secs: Some(172_800),
+                protected_reason: None,
+                hard_protected: false,
+                default_selected: true,
+                skip_min_age: false,
+                note: None,
+                clone_family_id: None,
+                facts: TreeFacts::default(),
+                identity: None,
+                accumulator: SpaceAccumulator::new(),
+            }],
+            clone_families: Vec::new(),
+            insights: Vec::new(),
+            combined_cleanable: SpaceStats::default(),
+            sum_individual_cleanable_reclaimable: 0,
+            clone_synergy_bytes: 0,
+            skipped_small_count: 0,
+            skipped_small_bytes: 0,
+            min_size_bytes: 100 * 1024 * 1024,
+            local_snapshots: Vec::new(),
+            active_builders: Vec::new(),
+        };
+
         let mut app = TuiApp {
             cfg: Config::default(),
             scan_opts: ScanOptions {
@@ -1865,6 +1595,7 @@ mod tests {
                 min_age: Duration::from_secs(86400),
                 min_size_bytes: 100 * 1024 * 1024,
                 include_heavy_caches: false,
+                include_insights: false,
                 ignore_age: false,
                 extra_roots: Vec::new(),
                 show_progress: false,
@@ -1891,19 +1622,16 @@ mod tests {
             toast: None,
             should_quit: false,
         };
-        app.apply_report(sample_report());
-        assert!(
-            app.selected_ids.is_empty(),
-            "TUI must start with 0 items selected"
-        );
+        app.apply_report(rep);
+        assert!(app.selected_ids.is_empty());
 
-        let mut term_wide = Terminal::new(TestBackend::new(140, 40)).unwrap();
-        term_wide.draw(|f| draw_ui(f, &mut app)).unwrap();
+        let mut wide = Terminal::new(TestBackend::new(140, 40)).unwrap();
+        wide.draw(|f| draw_ui(f, &mut app)).unwrap();
 
         app.toggle_current();
         assert_eq!(app.selected_ids.len(), 1);
         app.mode = AppMode::Confirm;
-        let mut term_narrow = Terminal::new(TestBackend::new(80, 24)).unwrap();
-        term_narrow.draw(|f| draw_ui(f, &mut app)).unwrap();
+        let mut narrow = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        narrow.draw(|f| draw_ui(f, &mut app)).unwrap();
     }
 }

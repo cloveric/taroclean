@@ -1,18 +1,27 @@
-[package]
-name = "taroclean"
-version = "0.1.0"
+[workspace]
+resolver = "2"
+members = [
+    "crates/taroclean-core",
+    "crates/taroclean-cli",
+    "crates/taroclean-app",
+]
+default-members = [
+    "crates/taroclean-core",
+    "crates/taroclean-cli",
+]
+
+[workspace.package]
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
-description = "Fast, APFS clone-aware disk cleanup CLI & TUI for TaroBird and macOS/Rust/Swift/Android/Node development"
 repository = "https://github.com/cloveric/taroclean"
-keywords = ["cli", "tui", "disk", "cleanup", "apfs"]
-categories = ["command-line-utilities", "development-tools", "filesystem"]
 
-[dependencies]
+[workspace.dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive", "wrap_help"] }
 crossterm = "0.28"
+gpui-kit = "=1.2.0"
 indicatif = "0.17"
 libc = "0.2"
 owo-colors = { version = "4", features = ["supports-colors"] }
@@ -21,11 +30,8 @@ rayon = "1"
 rustc-hash = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-toml = "0.8"
-walkdir = "2"
-
-[dev-dependencies]
 tempfile = "3"
+toml = "0.8"
 
 [profile.release]
 strip = true

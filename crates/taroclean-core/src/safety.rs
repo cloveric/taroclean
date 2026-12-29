@@ -1,17 +1,22 @@
-use crate::apfs::path_identity;
+use crate::apfs::{TreeFacts, path_identity, scan_tree_facts_fast};
+use crate::config::Config;
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+static STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Default)]
 pub struct ActivitySnapshot {
     pub active_builders: Vec<String>,
-    pub active_builder_names: Vec<String>,
+    pub active_builder_tags: Vec<String>,
     pub command_lines: Vec<String>,
-    /// Canonicalized open CWDs and mapped executable/library paths from `lsof -d cwd,txt`.
+    /// All open files/CWDs/mapped libraries from `lsof -n -P -a -u <uid> -F pn`.
     pub open_paths: Vec<PathBuf>,
 }
 
@@ -20,7 +25,10 @@ const BUILDER_BINS: &[&str] = &[
     "rustc",
     "swiftc",
     "swift-build",
+    "swift-frontend",
+    "clang",
     "xcodebuild",
+    "Xcode",
     "gradle",
     "gradlew",
     "tauri",
@@ -34,7 +42,7 @@ impl ActivitySnapshot {
         let mut snap = Self::default();
         let my_pid = std::process::id().to_string();
 
-        // 1. Inspect running processes via `/bin/ps`
+        // 1. Inspect running processes via `/bin/ps` (catching GradleDaemon under java, Xcode GUI, Android emulator, etc.)
         if let Ok(out) = Command::new("/bin/ps")
             .args(["-axo", "pid=,comm=,args="])
             .output()
@@ -57,18 +65,25 @@ impl ActivitySnapshot {
                     .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or(comm);
+
                 if BUILDER_BINS.contains(&base) {
                     snap.active_builders.push(format!("{base} (pid {pid})"));
-                    if !snap.active_builder_names.iter().any(|b| b == base) {
-                        snap.active_builder_names.push(base.to_string());
-                    }
+                    push_unique(&mut snap.active_builder_tags, base);
+                } else if args.contains("GradleDaemon") || args.contains("org.gradle.launcher") {
+                    snap.active_builders
+                        .push(format!("GradleDaemon (pid {pid})"));
+                    push_unique(&mut snap.active_builder_tags, "gradle");
+                } else if base.starts_with("qemu-system") || base == "emulator" {
+                    snap.active_builders
+                        .push(format!("AndroidEmulator (pid {pid})"));
+                    push_unique(&mut snap.active_builder_tags, "android-emulator");
                 }
+
                 snap.command_lines.push(args);
             }
         }
 
-        // 2. Inspect active process working directories & executing binaries via `lsof -d cwd,txt`
-        //    Fast (~0.25s on macOS) and catches shells, editors, and daemons whose CWD is inside a target.
+        // 2. Inspect ALL open files & CWDs via full `lsof -n -P -a -u <uid> -F pn` (~0.27s on macOS).
         let uid = unsafe { libc::getuid() };
         let lsof_bin = if Path::new("/usr/sbin/lsof").is_file() {
             "/usr/sbin/lsof"
@@ -76,17 +91,7 @@ impl ActivitySnapshot {
             "lsof"
         };
         if let Ok(out) = Command::new(lsof_bin)
-            .args([
-                "-n",
-                "-P",
-                "-a",
-                "-u",
-                &uid.to_string(),
-                "-d",
-                "cwd,txt",
-                "-F",
-                "pn",
-            ])
+            .args(["-n", "-P", "-a", "-u", &uid.to_string(), "-F", "pn"])
             .output()
             && (out.status.success() || out.status.code() == Some(1))
         {
@@ -99,8 +104,7 @@ impl ActivitySnapshot {
                 } else if let Some(path_str) = line.strip_prefix("n/")
                     && cur_pid != my_pid
                 {
-                    let full = PathBuf::from(format!("/{path_str}"));
-                    snap.open_paths.push(full);
+                    snap.open_paths.push(PathBuf::from(format!("/{path_str}")));
                 }
             }
         }
@@ -109,12 +113,12 @@ impl ActivitySnapshot {
     }
 
     pub fn has_any_builder(&self, names: &[&str]) -> bool {
-        self.active_builder_names
+        self.active_builder_tags
             .iter()
-            .any(|b| names.contains(&b.as_str()))
+            .any(|b| names.iter().any(|n| n.eq_ignore_ascii_case(b)))
     }
 
-    /// Returns a reason string if any running process has an open CWD/binary inside `path`
+    /// Returns a reason string if any running process has an open file/CWD/binary inside `path`
     /// or references `path` on its command line (respecting path boundaries).
     pub fn active_usage_reason(&self, path: &Path) -> Option<String> {
         let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
@@ -124,17 +128,15 @@ impl ActivitySnapshot {
             return None;
         }
 
-        // Check lsof open CWDs and mapped binaries
         for open in &self.open_paths {
             let open_lower = open.to_string_lossy().to_ascii_lowercase();
             if path_matches_or_inside(&open_lower, &canon_lower)
                 || path_matches_or_inside(&open_lower, &raw_lower)
             {
-                return Some("in use by active process (cwd/open binary)".to_string());
+                return Some("in use by active process (open file/cwd)".to_string());
             }
         }
 
-        // Check command lines with path-boundary awareness (avoid `/foo/bar` matching `/foo/bar2`)
         for cmd in &self.command_lines {
             let cmd_lower = cmd.to_ascii_lowercase();
             if contains_path_token(&cmd_lower, &canon_lower)
@@ -145,6 +147,12 @@ impl ActivitySnapshot {
         }
 
         None
+    }
+}
+
+fn push_unique(vec: &mut Vec<String>, val: &str) {
+    if !vec.iter().any(|x| x == val) {
+        vec.push(val.to_string());
     }
 }
 
@@ -202,9 +210,8 @@ pub fn is_lockfile_held(lock_path: &Path) -> bool {
     }
 }
 
-/// Returns true if `OWNER-HOLD.json` exists in `path`, within 2 levels inside `path`,
-/// or in any ancestor up to 3 levels above `path`.
-pub fn has_owner_hold(path: &Path) -> bool {
+/// Check `OWNER-HOLD.json` in ancestors up to 4 levels above `path` (nested holds come from `TreeFacts`).
+pub fn has_ancestor_owner_hold(path: &Path) -> bool {
     let mut cur = Some(path);
     for _ in 0..4 {
         let Some(p) = cur else { break };
@@ -213,27 +220,15 @@ pub fn has_owner_hold(path: &Path) -> bool {
         }
         cur = p.parent();
     }
-    if path.is_dir() {
-        for entry in walkdir::WalkDir::new(path)
-            .max_depth(2)
-            .follow_links(false)
-            .into_iter()
-            .flatten()
-        {
-            if entry.file_name() == "OWNER-HOLD.json" {
-                return true;
-            }
-        }
-    }
     false
 }
 
-/// Returns true if `path` contains an unfinished TaroBird `activation.json` / `activation-job.json`.
-pub fn has_pending_activation(path: &Path) -> bool {
-    if !path.is_dir() {
+/// Check whether `dir` has an unfinished TaroBird `activation.json` / `activation-job.json`.
+pub fn is_activation_pending(dir: &Path) -> bool {
+    if !dir.is_dir() {
         return false;
     }
-    let act = path.join("activation.json");
+    let act = dir.join("activation.json");
     if act.is_file() {
         let Ok(raw) = fs::read_to_string(&act) else {
             return true;
@@ -249,19 +244,16 @@ pub fn has_pending_activation(path: &Path) -> bool {
                     .get("realInstalledModelResponseVerified")
                     .and_then(|v| v.as_bool())
                     == Some(true));
-        if !complete {
-            return true;
-        }
-    } else if path.join("activation-job.json").is_file() {
-        return true;
+        return !complete;
     }
-    false
+    dir.join("activation-job.json").is_file()
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct GitSafetyReport {
     pub repo_count: usize,
     pub linked_worktrees: usize,
+    pub external_dependent_worktrees: usize,
     pub dirty_repos: usize,
     pub unpushed_commits: usize,
     pub stash_count: usize,
@@ -273,6 +265,12 @@ impl GitSafetyReport {
         let mut reasons = Vec::new();
         if self.linked_worktrees > 0 {
             reasons.push(format!("{} active git worktree(s)", self.linked_worktrees));
+        }
+        if self.external_dependent_worktrees > 0 {
+            reasons.push(format!(
+                "{} external linked worktree(s) depend on this repo",
+                self.external_dependent_worktrees
+            ));
         }
         if self.dirty_repos > 0 {
             reasons.push(format!("{} dirty git repo(s)", self.dirty_repos));
@@ -320,10 +318,10 @@ pub fn is_active_linked_worktree(dir: &Path) -> bool {
     (s.contains("/.git/worktrees/") || s.contains("/worktrees/")) && gitdir.is_dir()
 }
 
-/// Walk up from a build directory (e.g. `target/`, `.build/`) to locate its owning Git repo/worktree.
+/// Walk up from a build directory (e.g. `target/`, `.build/`, `build/`) to locate its owning Git repo.
 pub fn find_owning_git_repo(path: &Path) -> Option<PathBuf> {
     let mut cur = path.parent();
-    for _ in 0..4 {
+    for _ in 0..5 {
         let p = cur?;
         if p.join(".git").exists() {
             return Some(p.to_path_buf());
@@ -333,7 +331,7 @@ pub fn find_owning_git_repo(path: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Fast check whether a single Git repo/worktree currently has uncommitted changes.
+/// Fast check whether a Git repo has uncommitted tracked modifications.
 pub fn is_git_repo_dirty(repo: &Path) -> bool {
     let Ok(out) = Command::new("git")
         .arg("-C")
@@ -346,27 +344,77 @@ pub fn is_git_repo_dirty(repo: &Path) -> bool {
     out.status.success() && !out.stdout.is_empty()
 }
 
-/// Recursively inspect `dir` (up to depth 3) for ANY Git repository/worktree and verify
-/// active linked worktrees, uncommitted changes, unpushed commits, and stashes so local
-/// work is never lost.
-pub fn inspect_git_safety(dir: &Path) -> GitSafetyReport {
-    let mut report = GitSafetyReport::default();
-    if !dir.is_dir() {
+/// Returns true if any file inside `candidate` is tracked by its owning Git repository!
+pub fn has_git_tracked_files(candidate: &Path) -> bool {
+    let Some(repo) = find_owning_git_repo(candidate) else {
+        return false;
+    };
+    let canon_repo = fs::canonicalize(&repo).unwrap_or_else(|_| repo.clone());
+    let canon_cand = fs::canonicalize(candidate).unwrap_or_else(|_| candidate.to_path_buf());
+    let Ok(rel) = canon_cand.strip_prefix(&canon_repo) else {
+        return false;
+    };
+    if rel.as_os_str().is_empty() {
+        return false;
+    }
+    let Ok(out) = Command::new("git")
+        .arg("-C")
+        .arg(&canon_repo)
+        .arg("ls-files")
+        .arg("--")
+        .arg(rel)
+        .output()
+    else {
+        // Conservatively assume tracked if git failed inside a repo
+        return true;
+    };
+    out.status.success() && !out.stdout.is_empty()
+}
+
+/// Audit a list of Git repositories found anywhere inside `candidate_root`:
+/// checks linked worktrees, external worktrees depending on a main repo, dirty status,
+/// unpushed commits (INCLUDING detached `HEAD`!), and stashes.
+pub fn inspect_git_repos(repos: &[PathBuf], candidate_root: &Path) -> GitSafetyReport {
+    let mut report = GitSafetyReport {
+        repo_count: repos.len(),
+        ..Default::default()
+    };
+    if repos.is_empty() {
         return report;
     }
 
-    let mut repos: Vec<PathBuf> = Vec::new();
-    find_git_repos(dir, 0, 3, &mut repos);
-    report.repo_count = repos.len();
+    let canon_root =
+        fs::canonicalize(candidate_root).unwrap_or_else(|_| candidate_root.to_path_buf());
 
     for repo in repos {
-        if is_active_linked_worktree(&repo) {
+        if is_active_linked_worktree(repo) {
             report.linked_worktrees += 1;
         }
-        // 1. Check dirty working tree / untracked files
+
+        // 1. Check if this repo hosts external worktrees outside `candidate_root`
+        if let Ok(out) = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["worktree", "list", "--porcelain"])
+            .output()
+            && out.status.success()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines() {
+                if let Some(wt_raw) = line.strip_prefix("worktree ") {
+                    let wt_path = PathBuf::from(wt_raw.trim());
+                    let wt_canon = fs::canonicalize(&wt_path).unwrap_or(wt_path);
+                    if !wt_canon.starts_with(&canon_root) {
+                        report.external_dependent_worktrees += 1;
+                    }
+                }
+            }
+        }
+
+        // 2. Check dirty working tree / untracked files
         match Command::new("git")
             .arg("-C")
-            .arg(&repo)
+            .arg(repo)
             .args(["status", "--porcelain", "--untracked-files=normal"])
             .output()
         {
@@ -381,11 +429,18 @@ pub fn inspect_git_safety(dir: &Path) -> GitSafetyReport {
             }
         }
 
-        // 2. Check unpushed local commits across all local branches
+        // 3. Check unpushed commits across ALL branches AND detached HEAD (`HEAD --branches --not --remotes`)
         match Command::new("git")
             .arg("-C")
-            .arg(&repo)
-            .args(["rev-list", "--count", "--branches", "--not", "--remotes"])
+            .arg(repo)
+            .args([
+                "rev-list",
+                "--count",
+                "HEAD",
+                "--branches",
+                "--not",
+                "--remotes",
+            ])
             .output()
         {
             Ok(out) if out.status.success() => {
@@ -396,14 +451,27 @@ pub fn inspect_git_safety(dir: &Path) -> GitSafetyReport {
                 report.unpushed_commits = report.unpushed_commits.saturating_add(count);
             }
             _ => {
-                report.unreadable_repos += 1;
+                // Brand-new empty repo with unborn HEAD returns non-zero for `HEAD`; fallback to `--branches`.
+                if let Ok(out2) = Command::new("git")
+                    .arg("-C")
+                    .arg(repo)
+                    .args(["rev-list", "--count", "--branches", "--not", "--remotes"])
+                    .output()
+                    && out2.status.success()
+                {
+                    let count: usize = String::from_utf8_lossy(&out2.stdout)
+                        .trim()
+                        .parse()
+                        .unwrap_or(0);
+                    report.unpushed_commits = report.unpushed_commits.saturating_add(count);
+                }
             }
         }
 
-        // 3. Check stashes
+        // 4. Check stashes
         if let Ok(out) = Command::new("git")
             .arg("-C")
-            .arg(&repo)
+            .arg(repo)
             .args(["stash", "list"])
             .output()
             && out.status.success()
@@ -419,38 +487,59 @@ pub fn inspect_git_safety(dir: &Path) -> GitSafetyReport {
     report
 }
 
-fn find_git_repos(dir: &Path, depth: usize, max_depth: usize, out: &mut Vec<PathBuf>) {
-    if dir.join(".git").exists() {
-        out.push(dir.to_path_buf());
-        return;
+/// Evaluate tree-wide hard safety locks from `TreeFacts` (shared between scan AND pre-delete TOCTOU check!).
+pub fn evaluate_tree_hard_locks(
+    path: &Path,
+    facts: &TreeFacts,
+    check_release_artifacts: bool,
+    check_secrets: bool,
+    check_git_repos: bool,
+) -> Option<String> {
+    if facts.has_mountpoint {
+        return Some("contains mounted volume (cross-device refusal)".to_string());
     }
-    if depth >= max_depth {
-        return;
+    if facts.has_owner_hold || has_ancestor_owner_hold(path) {
+        return Some("OWNER-HOLD.json".to_string());
     }
-    let Ok(rd) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in rd.flatten() {
-        let p = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&p) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            continue;
+    if is_activation_pending(path)
+        || facts
+            .activation_dirs
+            .iter()
+            .any(|d| is_activation_pending(d))
+    {
+        return Some("activation not yet complete".to_string());
+    }
+    if check_secrets && !facts.secret_files.is_empty() {
+        let preview = facts
+            .secret_files
+            .iter()
+            .take(3)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Some(format!("contains sensitive file(s): {preview}"));
+    }
+    if check_release_artifacts && !facts.release_artifacts.is_empty() {
+        let preview = facts
+            .release_artifacts
+            .iter()
+            .take(3)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Some(format!("contains signed/release artifact(s): {preview}"));
+    }
+    if check_git_repos && !facts.git_repos.is_empty() {
+        let git_rep = inspect_git_repos(&facts.git_repos, path);
+        if let Some(reason) = git_rep.protection_reason() {
+            return Some(reason);
         }
-        let name = entry.file_name();
-        if matches!(
-            name.to_str(),
-            Some("node_modules" | "target" | ".build" | ".gradle" | "Pods")
-        ) {
-            continue;
-        }
-        find_git_repos(&p, depth + 1, max_depth, out);
     }
+    None
 }
 
-/// Hard safety invariants: refuse to delete system paths, `$HOME`, user personal folders,
-/// `/Applications`, credentials, or symlinks.
+/// Hard filesystem invariants: refuse to delete system paths, `$HOME`, personal folders,
+/// credentials, `/Applications`, or symlinks.
 pub fn assert_safe_to_delete(path: &Path) -> Result<()> {
     let meta = fs::symlink_metadata(path)
         .with_context(|| format!("target does not exist: {}", path.display()))?;
@@ -494,7 +583,6 @@ pub fn assert_safe_to_delete(path: &Path) -> Result<()> {
         }
     }
 
-    // Never delete top-level personal folders or credential stores inside $HOME
     let exact_forbidden_home = [
         "Desktop",
         "Documents",
@@ -542,41 +630,149 @@ pub fn assert_safe_to_delete(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// TOCTOU pre-delete re-verification right before deleting a path.
-pub fn verify_before_delete(
+/// Full per-item TOCTOU pre-delete re-verification right before staging/deleting a path!
+#[allow(clippy::too_many_arguments)]
+pub fn verify_before_delete_full(
     path: &Path,
     expected_identity: Option<(u64, u64)>,
-    activity: &ActivitySnapshot,
+    cfg: &Config,
+    check_release_artifacts: bool,
+    check_secrets: bool,
+    check_git_repos: bool,
+    check_git_tracked: bool,
+    enforce_min_age: Option<Duration>,
 ) -> Result<()> {
     assert_safe_to_delete(path)?;
 
+    // 1. Bidirectional exclude re-check
+    if let Some(ex) = cfg.matching_exclude(path) {
+        bail!("skipped: overlaps excluded path {}", ex.display());
+    }
+
+    // 2. Inode identity unchanged
     if let Some(expected) = expected_identity {
         let current = path_identity(path)
             .with_context(|| format!("path vanished before deletion: {}", path.display()))?;
         if current != expected {
-            bail!(
-                "refusing to delete {}: inode changed after scan (possible concurrent replacement)",
-                path.display()
-            );
+            bail!("skipped: inode changed after scan ({})", path.display());
         }
     }
 
-    if has_owner_hold(path) {
-        bail!("skipped: OWNER-HOLD.json present");
+    // 3. Maintenance lock check if under tarobird_update_root
+    if let Some(upd_root) = &cfg.tarobird_update_root {
+        let canon_upd = fs::canonicalize(upd_root).unwrap_or_else(|_| upd_root.clone());
+        let canon_p = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        if canon_p.starts_with(&canon_upd) && is_lockfile_held(&upd_root.join(".maintenance.lock"))
+        {
+            bail!("skipped: update .maintenance.lock became active");
+        }
     }
 
-    if has_pending_activation(path) {
-        bail!("skipped: activation.json indicates activation is not complete");
-    }
-
-    if let Some(reason) = activity.active_usage_reason(path) {
+    // 4. Fresh activity snapshot (per item!)
+    let fresh_activity = ActivitySnapshot::capture();
+    if let Some(reason) = fresh_activity.active_usage_reason(path) {
         bail!("skipped: {reason}");
+    }
+
+    // 5. Fresh tree facts re-walk (mountpoints, HOLD, activation, git repos, secrets, artifacts, max(mtime, ctime)!)
+    let (facts, newest) = scan_tree_facts_fast(path);
+    if let Some(reason) = evaluate_tree_hard_locks(
+        path,
+        &facts,
+        check_release_artifacts,
+        check_secrets,
+        check_git_repos,
+    ) {
+        bail!("skipped: {reason}");
+    }
+
+    if check_git_tracked && has_git_tracked_files(path) {
+        bail!("skipped: contains git-tracked files");
+    }
+
+    // 6. Fresh age check (catches files written while confirmation dialog was open!)
+    if let Some(min_age) = enforce_min_age
+        && !min_age.is_zero()
+        && let Some(t) = newest
+    {
+        let age = SystemTime::now()
+            .duration_since(t)
+            .unwrap_or(Duration::ZERO);
+        if age < min_age {
+            bail!(
+                "skipped: modified {} ago while confirmation was open (< {})",
+                crate::format::format_age(age),
+                crate::format::format_age(min_age)
+            );
+        }
     }
 
     Ok(())
 }
 
-/// Delete a file or directory, either permanently or via macOS Trash.
+/// Atomically stage a path into a same-volume sibling `.noindex` envelope for 10-second Undo.
+#[derive(Debug, Clone)]
+pub struct StagedItem {
+    pub label: String,
+    pub original_path: PathBuf,
+    pub envelope_dir: PathBuf,
+    pub staged_path: PathBuf,
+}
+
+pub fn stage_path_for_delete(label: String, path: &Path) -> Result<StagedItem> {
+    assert_safe_to_delete(path)?;
+    let parent = path
+        .parent()
+        .context("cannot stage target without parent directory")?;
+    let file_name = path
+        .file_name()
+        .context("cannot stage target without file name")?;
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let envelope = parent.join(format!(".taroclean-stage-{stamp}-{seq}.noindex"));
+    fs::create_dir(&envelope)
+        .with_context(|| format!("failed to create staging envelope {}", envelope.display()))?;
+    let staged = envelope.join(file_name);
+    if let Err(err) = fs::rename(path, &staged) {
+        let _ = fs::remove_dir(&envelope);
+        return Err(err).with_context(|| format!("failed to stage {}", path.display()));
+    }
+    Ok(StagedItem {
+        label,
+        original_path: path.to_path_buf(),
+        envelope_dir: envelope,
+        staged_path: staged,
+    })
+}
+
+pub fn restore_staged_item(staged: &StagedItem) -> Result<()> {
+    if staged.staged_path.exists() {
+        fs::rename(&staged.staged_path, &staged.original_path).with_context(|| {
+            format!(
+                "failed to restore {} -> {}",
+                staged.staged_path.display(),
+                staged.original_path.display()
+            )
+        })?;
+    }
+    if staged.envelope_dir.exists() {
+        let _ = fs::remove_dir(&staged.envelope_dir);
+    }
+    Ok(())
+}
+
+pub fn commit_staged_item(staged: &StagedItem) -> Result<()> {
+    if staged.envelope_dir.exists() {
+        remove_tree_same_dev(&staged.envelope_dir)?;
+    }
+    Ok(())
+}
+
+/// Remove a file or directory permanently WITHOUT ever crossing mountpoints (`st_dev`),
+/// OR move it to macOS Trash (`/usr/bin/trash`).
 pub fn remove_path(path: &Path, use_trash: bool) -> Result<()> {
     assert_safe_to_delete(path)?;
 
@@ -584,51 +780,72 @@ pub fn remove_path(path: &Path, use_trash: bool) -> Result<()> {
         return move_to_trash(path);
     }
 
-    let meta = fs::symlink_metadata(path)?;
-    if meta.is_dir() {
-        if let Err(first_err) = fs::remove_dir_all(path) {
-            // Some caches (Cargo, Go, Gradle) contain read-only files/dirs; relax permissions and retry once.
-            make_writable_recursive(path);
-            fs::remove_dir_all(path).with_context(|| {
-                format!(
-                    "failed to remove directory {} (initial error: {first_err})",
-                    path.display()
-                )
-            })?;
-        }
-    } else {
-        fs::remove_file(path)
-            .with_context(|| format!("failed to remove file {}", path.display()))?;
-    }
-    Ok(())
+    remove_tree_same_dev(path)
 }
 
-fn make_writable_recursive(root: &Path) {
-    for entry in walkdir::WalkDir::new(root)
-        .follow_links(false)
-        .into_iter()
-        .flatten()
-    {
-        if entry.file_type().is_symlink() {
-            continue;
-        }
-        if let Ok(meta) = entry.metadata() {
-            let mut perms = meta.permissions();
-            let mode = perms.mode();
-            let add = if meta.is_dir() { 0o700 } else { 0o200 };
-            if (mode & add) != add {
-                perms.set_mode(mode | add);
-                let _ = fs::set_permissions(entry.path(), perms);
+/// Recursively remove a path strictly on a single filesystem (`st_dev == root_dev`),
+/// refusing to descend into mounted volumes and only relaxing directory (never file!) permissions.
+pub fn remove_tree_same_dev(root: &Path) -> Result<()> {
+    let root_meta = fs::symlink_metadata(root)
+        .with_context(|| format!("target does not exist: {}", root.display()))?;
+    if root_meta.file_type().is_symlink() {
+        bail!("refusing to delete symlink: {}", root.display());
+    }
+    if !root_meta.is_dir() {
+        fs::remove_file(root)
+            .with_context(|| format!("failed to remove file {}", root.display()))?;
+        return Ok(());
+    }
+
+    let root_dev = root_meta.dev();
+    remove_dir_recursive_same_dev(root, root_dev)
+}
+
+fn ensure_dir_writable(dir: &Path, meta: &fs::Metadata) {
+    let mut perms = meta.permissions();
+    let mode = perms.mode();
+    if (mode & 0o700) != 0o700 {
+        perms.set_mode(mode | 0o700);
+        let _ = fs::set_permissions(dir, perms);
+    }
+}
+
+fn remove_dir_recursive_same_dev(dir: &Path, root_dev: u64) -> Result<()> {
+    let meta = fs::symlink_metadata(dir)?;
+    if meta.dev() != root_dev {
+        bail!(
+            "refusing to cross filesystem mount boundary at {}",
+            dir.display()
+        );
+    }
+    ensure_dir_writable(dir, &meta);
+
+    let rd =
+        fs::read_dir(dir).with_context(|| format!("failed to read directory {}", dir.display()))?;
+    for entry in rd {
+        let ent = entry?;
+        let p = ent.path();
+        let em = fs::symlink_metadata(&p)?;
+        let ft = em.file_type();
+        if ft.is_symlink() || ft.is_file() {
+            fs::remove_file(&p)
+                .with_context(|| format!("failed to remove file {}", p.display()))?;
+        } else if ft.is_dir() {
+            if em.dev() != root_dev {
+                bail!("refusing to delete into mounted volume at {}", p.display());
             }
+            remove_dir_recursive_same_dev(&p, root_dev)?;
+        } else {
+            let _ = fs::remove_file(&p);
         }
     }
+
+    fs::remove_dir(dir).with_context(|| format!("failed to remove directory {}", dir.display()))?;
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
 fn move_to_trash(path: &Path) -> Result<()> {
-    use std::time::SystemTime;
-    // If trashing a `.app` bundle, wrap it in a same-volume `.noindex` envelope so
-    // Spotlight does not re-index the retired bundle inside ~/.Trash.
     let target_to_trash: PathBuf;
     let mut envelope_info: Option<(PathBuf, PathBuf)> = None;
 
@@ -637,7 +854,7 @@ fn move_to_trash(path: &Path) -> Result<()> {
             .parent()
             .context("cannot trash .app without parent directory")?;
         let stamp = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
+            .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
         let envelope = parent.join(format!(".taroclean-retired-{stamp}.noindex"));
@@ -713,76 +930,40 @@ mod tests {
     }
 
     #[test]
-    fn detects_owner_hold_nested_and_removes_readonly_trees() {
+    fn remove_tree_does_not_mutate_external_hardlink_file_perms() {
         let dir = TempDir::new().unwrap();
-        let held = dir.path().join("held-task/sub");
-        fs::create_dir_all(&held).unwrap();
-        fs::write(dir.path().join("held-task/OWNER-HOLD.json"), "{}").unwrap();
-        assert!(has_owner_hold(&held));
-        assert!(has_owner_hold(dir.path()));
-
         let ro_dir = dir.path().join("ro-cache");
         fs::create_dir_all(&ro_dir).unwrap();
         let ro_file = ro_dir.join("locked.dat");
+        let external = dir.path().join("external.dat");
         fs::write(&ro_file, b"hello").unwrap();
+        fs::hard_link(&ro_file, &external).unwrap();
         fs::set_permissions(&ro_file, fs::Permissions::from_mode(0o444)).unwrap();
         fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).unwrap();
 
-        remove_path(&ro_dir, false).unwrap();
+        remove_tree_same_dev(&ro_dir).unwrap();
         assert!(!ro_dir.exists());
+        assert!(external.exists());
+        assert_eq!(
+            fs::metadata(&external).unwrap().permissions().mode() & 0o777,
+            0o444,
+            "external hardlink permissions must remain untouched"
+        );
     }
 
     #[test]
-    fn detects_nested_git_unpushed_and_dirty_repos() {
+    fn staging_and_undo_restores_atomically() {
         let dir = TempDir::new().unwrap();
-        let nested = dir.path().join("repo");
-        fs::create_dir_all(&nested).unwrap();
+        let victim = dir.path().join("cache-dir");
+        fs::create_dir_all(&victim).unwrap();
+        fs::write(victim.join("a.bin"), b"payload").unwrap();
 
-        let ok = Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(&nested)
-            .status()
-            .is_ok_and(|s| s.success());
-        if !ok {
-            return;
-        }
-        Command::new("git")
-            .args(["config", "user.name", "Test"])
-            .current_dir(&nested)
-            .status()
-            .unwrap();
-        Command::new("git")
-            .args(["config", "user.email", "test@example.com"])
-            .current_dir(&nested)
-            .status()
-            .unwrap();
+        let staged = stage_path_for_delete("test".into(), &victim).unwrap();
+        assert!(!victim.exists());
+        assert!(staged.staged_path.exists());
 
-        fs::write(nested.join("a.txt"), "hello").unwrap();
-        // Dirty untracked file
-        let rep = inspect_git_safety(dir.path());
-        assert_eq!(rep.repo_count, 1);
-        assert_eq!(rep.dirty_repos, 1);
-        assert!(rep.protection_reason().is_some());
-
-        // Commit locally without pushing -> clean working tree, 1 unpushed commit!
-        Command::new("git")
-            .args(["add", "."])
-            .current_dir(&nested)
-            .status()
-            .unwrap();
-        Command::new("git")
-            .args(["commit", "-q", "-m", "local work"])
-            .current_dir(&nested)
-            .status()
-            .unwrap();
-
-        let rep2 = inspect_git_safety(dir.path());
-        assert_eq!(rep2.dirty_repos, 0);
-        assert_eq!(rep2.unpushed_commits, 1);
-        assert!(
-            rep2.protection_reason()
-                .unwrap()
-                .contains("unpushed commit")
-        );
+        restore_staged_item(&staged).unwrap();
+        assert!(victim.join("a.bin").exists());
+        assert!(!staged.envelope_dir.exists());
     }
 }

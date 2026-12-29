@@ -1,18 +1,12 @@
-use crate::scanner::Category;
 use clap::{Args, Parser, Subcommand};
 use std::path::PathBuf;
+use taroclean_core::scanner::Category;
 
 #[derive(Debug, Parser)]
 #[command(
     name = "taroclean",
     version,
-    about = "Fast, APFS clone-aware disk cleanup CLI & TUI for TaroBird and macOS/Rust/Swift/Android/Node development",
-    long_about = "taroclean scans and safely reclaims disk space accumulated during TaroBird and multi-toolchain development.\n\n\
-        Running `taroclean` in an interactive terminal launches the full-screen TUI dashboard.\n\
-        Use `taroclean scan` for fast scriptable/pipeable CLI tables, or `taroclean clean --apply` for direct cleanup.\n\n\
-        On macOS APFS, `du` over-reports Copy-on-Write clones. taroclean queries native APFS extended attributes \
-        (`ATTR_CMNEXT_PRIVATESIZE`, `ATTR_CMNEXT_CLONEID`, `ATTR_CMNEXT_CLONE_REFCNT`) to show exact bytes freed \
-        both individually and when deleting clone siblings together."
+    about = "Fast, APFS clone-aware disk cleanup CLI, TUI & native macOS GUI for TaroBird development"
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -21,13 +15,16 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Commands {
-    /// Launch full-screen interactive TUI dashboard (default when run in a terminal)
+    /// Launch the native macOS pure-Rust desktop GUI (`TaroClean.app` / `taroclean-app`)
+    Gui,
+
+    /// Launch full-screen interactive terminal TUI dashboard
     Ui(UiArgs),
 
-    /// Scan TaroBird & developer caches, build targets, and snapshots (read-only)
+    /// Scan TaroBird & developer caches, build targets, simulators, and snapshots (read-only)
     Scan(ScanArgs),
 
-    /// Clean selected caches, build artifacts, and snapshots safely
+    /// Clean selected caches, build artifacts, simulators, and snapshots safely
     Clean(CleanArgs),
 
     /// Estimate exact bytes freed if PATH(s) were deleted together (APFS clones + hardlinks aware)
@@ -39,13 +36,13 @@ pub enum Commands {
     /// Show top disk consumers under a directory (APFS clone-aware)
     Top(TopArgs),
 
-    /// Show or initialize ~/.config/taroclean/config.toml
+    /// Show, initialize, or add permanent excludes to ~/.config/taroclean/config.toml
     Config(ConfigArgs),
 }
 
 #[derive(Debug, Args, Default)]
 pub struct UiArgs {
-    /// Categories to load into TUI (defaults to high-confidence safe categories: updates,builds,xcode,snapshots,caches)
+    /// Categories to load into TUI (defaults to high-confidence safe categories)
     #[arg(short, long, value_delimiter = ',')]
     pub category: Vec<Category>,
 
@@ -53,7 +50,7 @@ pub struct UiArgs {
     #[arg(short, long)]
     pub all: bool,
 
-    /// Minimum age before an item is eligible (e.g. 24h, 6h, 7d, 0). Overrides config.
+    /// Minimum age before an item is eligible (e.g. 24h, 7d, 0). Overrides config.
     #[arg(long)]
     pub min_age: Option<String>,
 
@@ -76,7 +73,7 @@ pub struct UiArgs {
 
 #[derive(Debug, Args, Default)]
 pub struct ScanArgs {
-    /// Categories to scan (comma-separated or repeated). Defaults to high-confidence safe categories (updates,builds,xcode,snapshots,caches).
+    /// Categories to scan (comma-separated or repeated)
     #[arg(short, long, value_delimiter = ',')]
     pub category: Vec<Category>,
 
@@ -84,7 +81,11 @@ pub struct ScanArgs {
     #[arg(short, long)]
     pub all: bool,
 
-    /// Minimum age before an item is eligible (e.g. 24h, 6h, 7d, 0). Overrides config.
+    /// Include read-only disk insights (chat attachments, AI sessions, HF models)
+    #[arg(long)]
+    pub insights: bool,
+
+    /// Minimum age before an item is eligible (e.g. 24h, 7d, 0). Overrides config.
     #[arg(long)]
     pub min_age: Option<String>,
 
@@ -107,7 +108,7 @@ pub struct ScanArgs {
 
 #[derive(Debug, Args)]
 pub struct CleanArgs {
-    /// Categories to clean (comma-separated or repeated). Defaults to high-confidence safe categories (updates,builds,xcode,snapshots,caches).
+    /// Categories to clean (comma-separated or repeated)
     #[arg(short, long, value_delimiter = ',')]
     pub category: Vec<Category>,
 
@@ -115,7 +116,11 @@ pub struct CleanArgs {
     #[arg(short, long)]
     pub all: bool,
 
-    /// Minimum age before an item is eligible (e.g. 24h, 6h, 7d, 0). Overrides config.
+    /// Also delete non-default opt-in items (e.g. simulators, scratch, snapshots) in non-interactive `--apply`
+    #[arg(long)]
+    pub include_opt_in: bool,
+
+    /// Minimum age before an item is eligible (e.g. 24h, 7d, 0). Overrides config.
     #[arg(long)]
     pub min_age: Option<String>,
 
